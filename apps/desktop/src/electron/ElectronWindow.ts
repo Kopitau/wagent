@@ -116,10 +116,13 @@ export class ElectronWindow extends Context.Service<
       behavior?: { readonly auxiliary?: boolean },
     ) => Effect.Effect<Electron.BrowserWindow, ElectronWindowCreateError>;
     readonly main: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
+    readonly wagent?: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly currentMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly focusedMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly setMain: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly clearMain: (window: Option.Option<Electron.BrowserWindow>) => Effect.Effect<void>;
+    readonly setWagent?: (window: Electron.BrowserWindow) => Effect.Effect<void>;
+    readonly clearWagent?: (window: Option.Option<Electron.BrowserWindow>) => Effect.Effect<void>;
     readonly prepareReveal: (window: Electron.BrowserWindow) => Effect.Effect<boolean>;
     readonly reveal: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly sendAll: (channel: string, ...args: readonly unknown[]) => Effect.Effect<void>;
@@ -147,6 +150,7 @@ export const make = Effect.gen(function* () {
   const captureRevealWindows = new Set<number>();
   yield* Effect.addFinalizer(() => Effect.sync(() => windowsForegroundFocus?.close()));
   const mainWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+  const wagentWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
   const auxiliaryWindows = new WeakSet<Electron.BrowserWindow>();
   const titleBarOverlayWindows = new WeakSet<Electron.BrowserWindow>();
 
@@ -181,6 +185,14 @@ export const make = Effect.gen(function* () {
       return Option.none<Electron.BrowserWindow>();
     }
     return main;
+  });
+
+  const liveWagent = Effect.gen(function* () {
+    const wagent = yield* Ref.get(wagentWindowRef);
+    if (Option.isNone(wagent) || (yield* isWindowDestroyed(wagent.value))) {
+      return Option.none<Electron.BrowserWindow>();
+    }
+    return wagent;
   });
 
   const currentMainOrFirst = Effect.gen(function* () {
@@ -254,6 +266,7 @@ export const make = Effect.gen(function* () {
       });
     }),
     main: liveMain,
+    wagent: liveWagent,
     currentMainOrFirst,
     focusedMainOrFirst,
     setMain: Effect.fn("ElectronWindow.setMain")(function (window) {
@@ -261,6 +274,20 @@ export const make = Effect.gen(function* () {
     }),
     clearMain: Effect.fn("ElectronWindow.clearMain")(function (window) {
       return Ref.update(mainWindowRef, (current) => {
+        if (Option.isNone(current)) {
+          return current;
+        }
+        if (Option.isSome(window) && current.value !== window.value) {
+          return current;
+        }
+        return Option.none();
+      });
+    }),
+    setWagent: Effect.fn("ElectronWindow.setWagent")(function (window) {
+      return Ref.set(wagentWindowRef, Option.some(window));
+    }),
+    clearWagent: Effect.fn("ElectronWindow.clearWagent")(function (window) {
+      return Ref.update(wagentWindowRef, (current) => {
         if (Option.isNone(current)) {
           return current;
         }
@@ -405,5 +432,15 @@ export const make = Effect.gen(function* () {
     }),
   });
 });
+
+export const readWagentWindow = (
+  electronWindow: ElectronWindow["Service"],
+): Effect.Effect<Option.Option<Electron.BrowserWindow>> => {
+  try {
+    return electronWindow.wagent ?? Effect.succeedNone;
+  } catch {
+    return Effect.succeedNone;
+  }
+};
 
 export const layer = Layer.effect(ElectronWindow, make);

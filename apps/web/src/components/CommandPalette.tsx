@@ -1,6 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { decodeMsg, msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
+import { openWagentWindow } from "../wagentWindow/openWagentWindow";
 import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
@@ -1771,28 +1772,39 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (libraryReadable) {
+  if (libraryReadable || wagentReadable) {
     actionItems.push({
       kind: "action",
-      value: "action:library",
-      searchTerms: ["library", "research", "notes", "articles", "papers", "reading", "bookmarks"],
-      title: gt("Open library"),
-      icon: <BookOpenIcon className={ITEM_ICON_CLASS} />,
+      value: "action:wagent",
+      searchTerms: [
+        "wagent",
+        "intel",
+        "intelligence",
+        "news",
+        "library",
+        "research",
+        "study",
+        "deepread",
+        "papers",
+        "books",
+      ],
+      title: gt("Open Wagent"),
+      icon: <BotIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
-        await navigate({ to: "/library" });
+        await openWagentWindow();
       },
     });
   }
 
-  if (wagentReadable) {
+  if (libraryReadable) {
     actionItems.push({
       kind: "action",
-      value: "action:wagent",
-      searchTerms: ["wagent", "assistant", "telegram", "digital twin", "exports", "personal"],
-      title: gt("Open Wagent"),
-      icon: <BotIcon className={ITEM_ICON_CLASS} />,
+      value: "action:wagent-study",
+      searchTerms: ["study", "library", "deepread", "papers", "books", "reading", "modules"],
+      title: gt("Open Wagent · Study & DeepRead"),
+      icon: <BookOpenIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
-        await navigate({ to: "/wagent" });
+        await openWagentWindow({ path: "/wagent-window/study" });
       },
     });
   }

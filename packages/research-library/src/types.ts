@@ -63,6 +63,14 @@ export interface LibraryEntryPage {
   readonly extractionStatus: LibraryPageExtractionStatus;
 }
 
+export interface LibraryBookChapter {
+  readonly chapterIndex: number;
+  readonly cfi: string;
+  readonly title: string;
+  readonly href: string;
+  readonly text: string;
+}
+
 export interface LibraryEntrySummary {
   readonly id: string;
   readonly kind: LibraryEntryKind;
@@ -103,6 +111,7 @@ export interface SaveLibraryEntryInput {
   readonly note?: string | undefined;
   readonly tags?: ReadonlyArray<string> | undefined;
   readonly pages?: ReadonlyArray<LibraryEntryPage> | undefined;
+  readonly chapters?: ReadonlyArray<LibraryBookChapter> | undefined;
   readonly pageCount?: number | undefined;
   readonly blobSha256?: string | null | undefined;
   readonly blobBytes?: number | null | undefined;
@@ -182,6 +191,14 @@ export interface LibraryExtractedPdf {
   readonly title: string | null;
   readonly body: string;
   readonly pages: ReadonlyArray<LibraryEntryPage>;
+}
+
+export interface LibraryExtractedEpub {
+  readonly pageCount: number;
+  readonly title: string | null;
+  readonly body: string;
+  readonly pages: ReadonlyArray<LibraryEntryPage>;
+  readonly chapters: ReadonlyArray<LibraryBookChapter>;
 }
 
 export interface LibraryMcpReadItemInput {
@@ -286,11 +303,13 @@ export interface LibraryReadingInsight {
 export interface LibraryReadingState {
   readonly entryId: string;
   readonly physicalPage: number;
+  readonly locationJson?: string | null | undefined;
   readonly paragraphs: ReadonlyArray<LibraryReadingParagraph>;
   readonly questions: ReadonlyArray<LibraryReadingQuestion>;
   readonly insights: ReadonlyArray<LibraryReadingInsight>;
   readonly preferences: Readonly<Record<string, string>>;
   readonly pages: ReadonlyArray<LibraryEntryPage>;
+  readonly chapters?: ReadonlyArray<LibraryBookChapter> | undefined;
 }
 
 export interface LibraryMcpReadingNotesInput {
@@ -418,4 +437,284 @@ export interface LibraryDailyAiBudgetAttempt {
   readonly allowed: boolean;
   readonly usedCount: number;
   readonly usageDate: string;
+}
+
+export type StudyPlanMode = "plan" | "library";
+export type StudyItemStatus = "todo" | "reading" | "done";
+export type StudyItemAddedFrom = "intel" | "manual" | "wkb";
+export type DeleteStudyNodeKind = "subject" | "plan" | "module" | "item";
+
+export interface StudySubject {
+  readonly id: string;
+  readonly name: string;
+  readonly icon: string;
+  readonly goal: string;
+  readonly order: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface StudyPlan {
+  readonly id: string;
+  readonly subjectId: string;
+  readonly name: string;
+  readonly mode: StudyPlanMode;
+  readonly targetDate: string | null;
+  readonly order: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface StudyModule {
+  readonly id: string;
+  readonly planId: string;
+  readonly name: string;
+  readonly goal: string;
+  readonly notesMd: string;
+  readonly order: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface StudyItem {
+  readonly id: string;
+  readonly moduleId: string;
+  readonly entryId: string;
+  readonly order: number;
+  readonly status: StudyItemStatus;
+  readonly progressPct: number;
+  readonly addedFrom: StudyItemAddedFrom;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly entry: LibraryEntrySummary | null;
+}
+
+export interface StudyTree {
+  readonly subjects: ReadonlyArray<StudySubject>;
+  readonly plans: ReadonlyArray<StudyPlan>;
+  readonly modules: ReadonlyArray<StudyModule>;
+  readonly items: ReadonlyArray<StudyItem>;
+  readonly unfiledEntries: ReadonlyArray<LibraryEntrySummary>;
+}
+
+export interface UpsertStudySubjectInput {
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly icon?: string | undefined;
+  readonly goal?: string | undefined;
+  readonly order?: number | undefined;
+}
+
+export interface UpsertStudyPlanInput {
+  readonly id?: string | undefined;
+  readonly subjectId: string;
+  readonly name: string;
+  readonly mode: StudyPlanMode;
+  readonly targetDate?: string | null | undefined;
+  readonly order?: number | undefined;
+}
+
+export interface UpsertStudyModuleInput {
+  readonly id?: string | undefined;
+  readonly planId: string;
+  readonly name: string;
+  readonly goal?: string | undefined;
+  readonly notesMd?: string | undefined;
+  readonly order?: number | undefined;
+}
+
+export interface UpsertStudyItemRecordInput {
+  readonly moduleId: string;
+  readonly entryId: string;
+  readonly addedFrom?: StudyItemAddedFrom | undefined;
+  readonly status?: StudyItemStatus | undefined;
+}
+
+export interface UpdateStudyItemRecordInput {
+  readonly id: string;
+  readonly moduleId?: string | undefined;
+  readonly status?: StudyItemStatus | undefined;
+  readonly progressPct?: number | undefined;
+  readonly order?: number | undefined;
+}
+
+export type IntelCategory = "x" | "paper" | "hf" | "blog" | "custom";
+export type IntelAdapterKind =
+  | "rss"
+  | "arxiv"
+  | "hf_daily_papers"
+  | "hf_trending"
+  | "github_releases"
+  | "x_watchlist"
+  | "web_index";
+export type IntelPortalAuthMode = "none" | "t3_browser" | "bearer_secret";
+export type IntelPortalStatus = "ok" | "needs_login" | "error" | "idle";
+export type IntelDigestStyle = "3_sentence_summary" | "5_bullets" | "table" | "deep_memo";
+export type IntelDigestLanguage = "zh-CN" | "en" | "bilingual";
+
+export interface IntelPortalRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly category: IntelCategory;
+  readonly adapter: IntelAdapterKind;
+  readonly target: string;
+  readonly enabled: boolean;
+  readonly authMode: IntelPortalAuthMode;
+  readonly intervalMinutes: number;
+  readonly maxItems: number;
+  readonly lastFetchedAt: string | null;
+  readonly lastStatus: IntelPortalStatus;
+  readonly lastError: string | null;
+  readonly lastFetchedCount: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface UpsertIntelPortalRecordInput {
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly category: IntelCategory;
+  readonly adapter: IntelAdapterKind;
+  readonly target: string;
+  readonly enabled?: boolean | undefined;
+  readonly authMode?: IntelPortalAuthMode | undefined;
+  readonly intervalMinutes?: number | undefined;
+  readonly maxItems?: number | undefined;
+}
+
+export interface IntelFocusTopicRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly weight: number;
+  readonly expiresAt: string | null;
+}
+
+export interface IntelCategoryRuleRecord {
+  readonly category: IntelCategory;
+  readonly mustInclude: ReadonlyArray<string>;
+  readonly mustExclude: ReadonlyArray<string>;
+  readonly customInstruction: string;
+}
+
+export interface IntelDigestFormatRecord {
+  readonly style: IntelDigestStyle;
+  readonly language: IntelDigestLanguage;
+  readonly includeWhyItMatters: boolean;
+  readonly maxItemsPerRun: number;
+}
+
+export interface IntelProfileRecord {
+  readonly revision: number;
+  readonly currentFocus: ReadonlyArray<IntelFocusTopicRecord>;
+  readonly categoryRules: ReadonlyArray<IntelCategoryRuleRecord>;
+  readonly digestFormat: IntelDigestFormatRecord;
+  readonly preferredInstanceId: string | null;
+  readonly preferredModel: string | null;
+  readonly summaryNote: string;
+  readonly updatedAt: string;
+}
+
+export interface IntelProfileRevisionSummaryRecord {
+  readonly revision: number;
+  readonly summaryNote: string;
+  readonly updatedAt: string;
+}
+
+export interface IntelProfilePatchRecord {
+  readonly summary: string;
+  readonly addFocus?: ReadonlyArray<IntelFocusTopicRecord> | undefined;
+  readonly removeFocusIds?: ReadonlyArray<string> | undefined;
+  readonly replaceFocus?: ReadonlyArray<IntelFocusTopicRecord> | undefined;
+  readonly upsertCategoryRules?: ReadonlyArray<IntelCategoryRuleRecord> | undefined;
+  readonly digestFormatPatch?:
+    | {
+        readonly style?: IntelDigestStyle | undefined;
+        readonly language?: IntelDigestLanguage | undefined;
+        readonly includeWhyItMatters?: boolean | undefined;
+        readonly maxItemsPerRun?: number | undefined;
+      }
+    | undefined;
+  readonly preferredInstanceId?: string | null | undefined;
+  readonly preferredModel?: string | null | undefined;
+  readonly upsertPortals?:
+    | ReadonlyArray<{
+        readonly id?: string | undefined;
+        readonly name: string;
+        readonly category: IntelCategory;
+        readonly adapter: IntelAdapterKind;
+        readonly target: string;
+        readonly authMode?: IntelPortalAuthMode | undefined;
+        readonly enabled?: boolean | undefined;
+      }>
+    | undefined;
+  readonly togglePortalIds?:
+    | ReadonlyArray<{
+        readonly id: string;
+        readonly enabled: boolean;
+      }>
+    | undefined;
+  readonly deletePortalIds?: ReadonlyArray<string> | undefined;
+}
+
+export interface IntelItemRecord {
+  readonly id: string;
+  readonly portalId: string;
+  readonly portalName: string;
+  readonly category: IntelCategory;
+  readonly title: string;
+  readonly url: string | null;
+  readonly author: string | null;
+  readonly publishedAt: string | null;
+  readonly fetchedAt: string;
+  readonly rawExcerpt: string;
+  readonly digestBullets: ReadonlyArray<string>;
+  readonly whyItMatters: string;
+  readonly relevanceScore: number;
+  readonly matchedFocus: ReadonlyArray<string>;
+  readonly filteredOut: boolean;
+  readonly filterReason: string | null;
+  readonly savedEntryId: string | null;
+  readonly savedToModuleId: string | null;
+  readonly sentToT3At: string | null;
+  readonly dismissed: boolean;
+}
+
+export interface UpsertIntelItemRecordInput {
+  readonly dedupeKey: string;
+  readonly portalId: string;
+  readonly portalName: string;
+  readonly category: IntelCategory;
+  readonly title: string;
+  readonly url: string | null;
+  readonly author: string | null;
+  readonly publishedAt: string | null;
+  readonly fetchedAt: string;
+  readonly rawExcerpt: string;
+  readonly digestBullets: ReadonlyArray<string>;
+  readonly whyItMatters: string;
+  readonly relevanceScore: number;
+  readonly matchedFocus: ReadonlyArray<string>;
+  readonly filteredOut: boolean;
+  readonly filterReason: string | null;
+}
+
+export interface IntelBriefRecord {
+  readonly id: string;
+  readonly generatedAt: string;
+  readonly profileRevision: number;
+  readonly headline: string;
+  readonly overviewBullets: ReadonlyArray<string>;
+  readonly itemIds: ReadonlyArray<string>;
+  readonly filteredCount: number;
+  readonly modelId: string;
+}
+
+export interface IntelDirectorMessageRecord {
+  readonly id: string;
+  readonly role: "user" | "assistant";
+  readonly content: string;
+  readonly proposedPatch: IntelProfilePatchRecord | null;
+  readonly patchStatus: "none" | "pending" | "applied" | "ignored";
+  readonly resultingRevision: number | null;
+  readonly createdAt: string;
 }

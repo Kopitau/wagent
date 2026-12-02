@@ -78,6 +78,8 @@ import * as LoopbackTunnel from "./preview/LoopbackTunnel.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import * as PreviewPasskeys from "./preview/Passkeys.ts";
 import * as DesktopWindow from "./window/DesktopWindow.ts";
+import * as WagentWindow from "./window/WagentWindow.ts";
+import * as WagentWindowIpc from "./ipc/methods/wagentWindow.ts";
 import * as DesktopWslBackend from "./wsl/DesktopWslBackend.ts";
 import * as DesktopWslEnvironment from "./wsl/DesktopWslEnvironment.ts";
 import * as DesktopWslServerTree from "./wsl/DesktopWslServerTree.ts";
@@ -179,10 +181,12 @@ const layerDesktopPreview = PreviewManager.layer.pipe(
   Layer.provideMerge(layerDesktopFoundation),
 );
 
-const layerDesktopWindow = DesktopWindow.layer.pipe(
+const layerDesktopWindowBase = Layer.merge(DesktopWindow.layer, WagentWindow.layer).pipe(
   Layer.provideMerge(layerDesktopServerExposure),
   Layer.provideMerge(layerDesktopPreview),
 );
+
+const layerDesktopWindow = WagentWindowIpc.layer.pipe(Layer.provideMerge(layerDesktopWindowBase));
 
 const layerDesktopSnapShot = DesktopSnapShot.layer.pipe(
   Layer.provideMerge(layerDesktopWindow),

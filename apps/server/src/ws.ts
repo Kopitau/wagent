@@ -267,6 +267,7 @@ import * as TriageService from "./triage/TriageService.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as LibraryService from "./library/LibraryService.ts";
+import * as IntelService from "./intel/IntelService.ts";
 import * as WagentService from "./wagent/WagentService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
@@ -744,6 +745,8 @@ const SPLIT_WS_RPC_PREFIXES = [
   "issueTrackers",
   "provider",
   "orchestration",
+  "study",
+  "intel",
 ] as const;
 type SplitWsRpc = Extract<
   ServerWsRpc,
@@ -1516,6 +1519,7 @@ export const layerWsRpc = (
       const pullRequests = yield* PullRequestService.PullRequestService;
       const issues = yield* IssueService.IssueService;
       const library = yield* LibraryService.LibraryService;
+      const intel = yield* IntelService.IntelService;
       const wagent = yield* WagentService.WagentService;
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
       const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
@@ -3181,6 +3185,25 @@ export const layerWsRpc = (
         [WS_METHODS.libraryDeleteFeed]: (input) => library.deleteFeed(input),
         [WS_METHODS.libraryRunFeedNow]: (input) => library.runFeedNow(input),
         [WS_METHODS.libraryRunWorkHarvest]: (input) => library.runWorkHarvest(input),
+        [WS_METHODS.studyListTree]: () => library.studyListTree(),
+        [WS_METHODS.studyUpsertSubject]: (input) => library.studyUpsertSubject(input),
+        [WS_METHODS.studyUpsertPlan]: (input) => library.studyUpsertPlan(input),
+        [WS_METHODS.studyUpsertModule]: (input) => library.studyUpsertModule(input),
+        [WS_METHODS.studyDeleteNode]: (input) => library.studyDeleteNode(input),
+        [WS_METHODS.studyAddItem]: (input) => library.studyAddItem(input),
+        [WS_METHODS.studyUpdateItem]: (input) => library.studyUpdateItem(input),
+        [WS_METHODS.studyReorderItems]: (input) => library.studyReorderItems(input),
+        [WS_METHODS.intelGetBootstrap]: (input) => intel.getBootstrap(input),
+        [WS_METHODS.intelRefresh]: (input) => intel.refresh(input),
+        [WS_METHODS.intelUpsertPortal]: (input) => intel.upsertPortal(input),
+        [WS_METHODS.intelTogglePortal]: (input) => intel.togglePortal(input),
+        [WS_METHODS.intelDeletePortal]: (input) => intel.deletePortal(input),
+        [WS_METHODS.intelDirectorSend]: (input) => intel.directorSend(input),
+        [WS_METHODS.intelApplyPatch]: (input) => intel.applyPatch(input),
+        [WS_METHODS.intelIgnoreProposal]: (input) => intel.ignoreProposal(input),
+        [WS_METHODS.intelRollbackProfile]: (input) => intel.rollbackProfile(input),
+        [WS_METHODS.intelUpdateItemState]: (input) => intel.updateItemState(input),
+        [WS_METHODS.intelOpenInDeepRead]: (input) => intel.openInDeepRead(input),
         [WS_METHODS.wagentStatus]: () => wagent.status,
         [WS_METHODS.wagentSend]: (input) => wagent.send(input, { source: "ui" }),
         [WS_METHODS.wagentAbort]: (input) => wagent.abort(input),
@@ -3803,6 +3826,7 @@ export const layer = Layer.unwrap(
     const pullRequests = yield* PullRequestService.PullRequestService;
     const issues = yield* IssueService.IssueService;
     const library = yield* LibraryService.LibraryService;
+    const intel = yield* IntelService.IntelService;
     const wagent = yield* WagentService.WagentService;
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
@@ -3904,8 +3928,13 @@ export const layer = Layer.unwrap(
               // Share server-lifetime PR caches so WS mutations invalidate every client's HTTP diffs.
               Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
               Layer.provide(Layer.succeed(IssueService.IssueService, issues)),
-              Layer.provide(Layer.succeed(LibraryService.LibraryService, library)),
-              Layer.provide(Layer.succeed(WagentService.WagentService, wagent)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(LibraryService.LibraryService, library),
+                  Layer.succeed(IntelService.IntelService, intel),
+                  Layer.succeed(WagentService.WagentService, wagent),
+                ),
+              ),
               Layer.provide(Layer.succeed(ThreadIssueService.ThreadIssueService, threadIssues)),
               Layer.provide(
                 Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),

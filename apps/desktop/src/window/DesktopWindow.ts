@@ -76,7 +76,7 @@ function parseMailtoAddress(rawUrl: string): Option.Option<string> {
   }
 }
 
-function syncMacosWindowButtons(window: Electron.BrowserWindow): void {
+export function syncMacosWindowButtons(window: Electron.BrowserWindow): void {
   if (window.isDestroyed() || window.isFullScreen()) return;
   window.setWindowButtonPosition({
     x: 16,
@@ -90,11 +90,11 @@ function syncMacosWindowButtons(window: Electron.BrowserWindow): void {
 const TITLEBAR_COLOR = "#01000000"; // #00000000 does not work correctly on Linux
 const TITLEBAR_LIGHT_SYMBOL_COLOR = "#1f2937";
 const TITLEBAR_DARK_SYMBOL_COLOR = "#f8fafc";
-const MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS = 500;
-const DEVELOPMENT_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
-const RENDERER_RECOVERY_RELOAD_DELAY_MS = 500;
-const RENDERER_RECOVERY_MAX_ATTEMPTS = 3;
-const RENDERER_RECOVERY_WINDOW_MS = 60_000;
+export const MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS = 500;
+export const DEVELOPMENT_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
+export const RENDERER_RECOVERY_RELOAD_DELAY_MS = 500;
+export const RENDERER_RECOVERY_MAX_ATTEMPTS = 3;
+export const RENDERER_RECOVERY_WINDOW_MS = 60_000;
 const DEVELOPMENT_RETRYABLE_LOAD_ERROR_CODES = new Set([-2, -7, -9, -102, -105, -106, -118]);
 
 type WindowTitleBarOptions = Pick<
@@ -153,7 +153,7 @@ export class DesktopWindow extends Context.Service<
 const { logInfo: logWindowInfo, logWarning: logWindowWarning } =
   makeComponentLogger("desktop-window");
 
-function getIconOption(
+export function getIconOption(
   iconPaths: DesktopAssets.DesktopIconPaths,
   platform: NodeJS.Platform,
 ): { icon: string } | Record<string, never> {
@@ -165,16 +165,16 @@ function getIconOption(
   });
 }
 
-function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
+export function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
   return shouldUseDarkColors ? "#000000" : "#ffffff";
 }
 
-type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
+export type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
 
 // A window snapped to a display edge can be reported 1px past that edge.
 const SAVED_BOUNDS_EDGE_TOLERANCE_PX = 1;
 
-function windowFitsWithinDisplay(
+export function windowFitsWithinDisplay(
   windowBounds: DesktopAppSettings.DesktopWindowBounds,
   displayBounds: DisplayBounds,
 ): boolean {
@@ -193,7 +193,7 @@ function overlapArea(left: DisplayBounds, right: DisplayBounds): number {
   return width > 0 && height > 0 ? width * height : 0;
 }
 
-function displayMatching(
+export function displayMatching(
   bounds: DisplayBounds,
   displays: readonly DisplayBounds[],
 ): DisplayBounds | undefined {
@@ -210,7 +210,7 @@ function displayMatching(
 }
 
 // Normal bounds of a maximized window can sit on, or straddle into, another display than the window.
-function normalBoundsOnWindowDisplay(
+export function normalBoundsOnWindowDisplay(
   normalBounds: DisplayBounds,
   windowBounds: DisplayBounds,
   displays: readonly DisplayBounds[],
@@ -231,7 +231,7 @@ function normalBoundsOnWindowDisplay(
   };
 }
 
-function readDisplayBoundsOrEmpty(): readonly DisplayBounds[] {
+export function readDisplayBoundsOrEmpty(): readonly DisplayBounds[] {
   try {
     return Electron.screen.getAllDisplays().map((display) => display.bounds);
   } catch {
@@ -239,7 +239,7 @@ function readDisplayBoundsOrEmpty(): readonly DisplayBounds[] {
   }
 }
 
-function windowBoundsEqual(
+export function windowBoundsEqual(
   left: DesktopAppSettings.DesktopWindowBounds,
   right: DesktopAppSettings.DesktopWindowBounds,
 ): boolean {
@@ -291,7 +291,7 @@ export function isSameOriginRendererNavigation(input: {
   }
 }
 
-function isRetryableDevelopmentRendererLoadFailure(input: {
+export function isRetryableDevelopmentRendererLoadFailure(input: {
   readonly applicationUrl: string;
   readonly errorCode: number;
   readonly isMainFrame: boolean;
@@ -307,7 +307,7 @@ function isRetryableDevelopmentRendererLoadFailure(input: {
   );
 }
 
-function concealPendingQuitWindow(
+export function concealPendingQuitWindow(
   window: Pick<
     Electron.BrowserWindow,
     "isDestroyed" | "isFullScreen" | "setFullScreen" | "setOpacity"
@@ -321,7 +321,7 @@ function concealPendingQuitWindow(
   window.setOpacity(0);
 }
 
-function getWindowTitleBarOptions(
+export function getWindowTitleBarOptions(
   shouldUseDarkColors: boolean,
   platform: NodeJS.Platform,
 ): WindowTitleBarOptions {
@@ -1256,6 +1256,16 @@ export const make = Effect.gen(function* () {
     }),
     zoomMain: Effect.fn("desktop.window.zoomMain")(function* (direction) {
       yield* Effect.annotateCurrentSpan({ direction });
+      const wagent = yield* ElectronWindow.readWagentWindow(electronWindow);
+      if (
+        Option.isSome(wagent) &&
+        !wagent.value.isDestroyed() &&
+        typeof wagent.value.isFocused === "function" &&
+        wagent.value.isFocused()
+      ) {
+        yield* zoomWindow(wagent.value, direction);
+        return;
+      }
       const window = yield* electronWindow.main;
       if (Option.isNone(window) || window.value.isDestroyed()) {
         return;
@@ -1264,10 +1274,17 @@ export const make = Effect.gen(function* () {
     }),
     runMainContentsCommand: Effect.fn("desktop.window.runMainContentsCommand")(function* (command) {
       yield* Effect.annotateCurrentSpan({ command });
-      // A focused OAuth popup must not receive the app's Reload command.
-      const window = yield* electronWindow.main;
-      if (Option.isNone(window) || window.value.isDestroyed()) return;
-      const webContents = window.value.webContents;
+      // A focused OAuth popup must not receive the app's Reload command, while the standalone Wagent window should.
+      const wagent = yield* ElectronWindow.readWagentWindow(electronWindow);
+      const target =
+        Option.isSome(wagent) &&
+        !wagent.value.isDestroyed() &&
+        typeof wagent.value.isFocused === "function" &&
+        wagent.value.isFocused()
+          ? wagent
+          : yield* electronWindow.main;
+      if (Option.isNone(target) || target.value.isDestroyed()) return;
+      const webContents = target.value.webContents;
       if (command === "reload") webContents.reload();
       else if (command === "forceReload") webContents.reloadIgnoringCache();
       else webContents.toggleDevTools();

@@ -134,7 +134,7 @@ function formatRunStatusBadge(
   }
 }
 
-function WagentApprovalSection(props: {
+export function WagentApprovalSection(props: {
   readonly approvals: ReadonlyArray<WagentPendingApproval>;
   readonly canOperate: boolean;
   readonly busyApprovalId: string | null;
@@ -196,7 +196,7 @@ function WagentApprovalSection(props: {
   );
 }
 
-function WagentSettingsDialog(props: {
+export function WagentSettingsDialog(props: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly config: WagentConfigView;

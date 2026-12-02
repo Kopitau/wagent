@@ -64,6 +64,20 @@ import {
   LibraryWkbError,
   type LibraryWkbStatusResult,
   SecretReference,
+  type StudyAddItemInput,
+  type StudyDeleteNodeInput,
+  type StudyDeleteNodeResult,
+  type StudyItem,
+  type StudyModule,
+  type StudyPlan,
+  type StudyReorderItemsInput,
+  type StudyReorderItemsResult,
+  type StudySubject,
+  type StudyTreeResult,
+  type StudyUpdateItemInput,
+  type StudyUpsertModuleInput,
+  type StudyUpsertPlanInput,
+  type StudyUpsertSubjectInput,
 } from "@t3tools/contracts";
 import {
   LIBRARY_DEFAULT_BLOB_GC_GRACE_MS,
@@ -96,16 +110,21 @@ import {
 import {
   blobExistsOnDisk,
   cleanupStagedBlob,
+  extractEpubFromFile,
   fetchFeedItems,
   fetchWebArticle,
   inferWebEntryKind,
   openLibraryDatabase,
+  publishStagedEpubBlob,
   publishStagedPdfBlob,
   recoverAndSweepBlobs,
   resolveBlobPath,
+  resolveEpubBlobPath,
   searchImaKnowledgeBase,
+  stageEpubBlobFromStream,
   stagePdfBlobFromFile,
   stagePdfBlobFromStream,
+  type LibraryDatabase,
   type StagedPdfBlob,
 } from "@t3tools/research-library/server";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -206,7 +225,7 @@ function derivePdfTitle(
   const trimmedExtracted = extractedTitle?.trim();
   if (trimmedExtracted) return trimmedExtracted.slice(0, LIBRARY_MAX_TITLE_CHARS);
   const baseName = fileName.trim().split(/[\\/]/u).pop() ?? "";
-  const withoutExt = baseName.replace(/\.pdf$/iu, "").trim();
+  const withoutExt = baseName.replace(/\.(pdf|epub)$/iu, "").trim();
   return (withoutExt || "Untitled PDF").slice(0, LIBRARY_MAX_TITLE_CHARS);
 }
 
@@ -321,6 +340,30 @@ export class LibraryService extends Context.Service<
       readonly tempGraceMs?: number | undefined;
       readonly unlinkFn?: ((filePath: string) => Promise<void>) | undefined;
     }) => Effect.Effect<LibraryBlobGcReport, LibraryRpcError>;
+    readonly withDatabase: <A>(
+      operation: string,
+      fn: (database: LibraryDatabase) => A,
+    ) => Effect.Effect<A, LibraryRpcError>;
+    readonly studyListTree: () => Effect.Effect<StudyTreeResult, LibraryRpcError>;
+    readonly studyUpsertSubject: (
+      input: StudyUpsertSubjectInput,
+    ) => Effect.Effect<StudySubject, LibraryRpcError>;
+    readonly studyUpsertPlan: (
+      input: StudyUpsertPlanInput,
+    ) => Effect.Effect<StudyPlan, LibraryRpcError>;
+    readonly studyUpsertModule: (
+      input: StudyUpsertModuleInput,
+    ) => Effect.Effect<StudyModule, LibraryRpcError>;
+    readonly studyDeleteNode: (
+      input: StudyDeleteNodeInput,
+    ) => Effect.Effect<StudyDeleteNodeResult, LibraryRpcError>;
+    readonly studyAddItem: (input: StudyAddItemInput) => Effect.Effect<StudyItem, LibraryRpcError>;
+    readonly studyUpdateItem: (
+      input: StudyUpdateItemInput,
+    ) => Effect.Effect<StudyItem, LibraryRpcError>;
+    readonly studyReorderItems: (
+      input: StudyReorderItemsInput,
+    ) => Effect.Effect<StudyReorderItemsResult, LibraryRpcError>;
   }
 >()("t3/library/LibraryService") {}
 
@@ -518,8 +561,63 @@ const make = Effect.gen(function* () {
   const uploadPdfStream: LibraryService["Service"]["uploadPdfStream"] = Effect.fn(
     "LibraryService.uploadPdfStream",
   )(function* (input) {
+    const isEpub = input.fileName.trim().toLowerCase().endsWith(".epub");
     let staged: StagedPdfBlob | null = null;
     return yield* Effect.gen(function* () {
+      if (isEpub) {
+        staged = yield* Effect.tryPromise({
+          try: (signal) =>
+            stageEpubBlobFromStream({
+              blobsDir,
+              chunks: input.chunks,
+              maxBytes: input.maxBytes ?? LIBRARY_MAX_PDF_UPLOAD_BYTES,
+              isWindows,
+              signal,
+            }),
+          catch: (cause) => mapLibraryError("uploadEpub", cause),
+        });
+        const stagedPath = staged.tmpPath;
+        const extractedEpub = yield* Effect.tryPromise({
+          try: () => extractEpubFromFile(stagedPath),
+          catch: (cause) => mapLibraryError("extractEpub", cause),
+        });
+        const stagedForPublish = staged;
+        const title = derivePdfTitle(input.title, extractedEpub.title, input.fileName);
+
+        return yield* lock.withPermits(1)(
+          Effect.gen(function* () {
+            const published = yield* Effect.tryPromise({
+              try: () =>
+                publishStagedEpubBlob({
+                  blobsDir,
+                  staged: stagedForPublish,
+                  isWindows,
+                }),
+              catch: (cause) => mapLibraryError("publishEpubBlob", cause),
+            });
+            staged = null;
+
+            const entry = yield* Effect.try({
+              try: () =>
+                database.saveEntry({
+                  kind: "epub",
+                  title,
+                  body: extractedEpub.body,
+                  note: input.note,
+                  tags: input.tags,
+                  pages: extractedEpub.pages,
+                  chapters: extractedEpub.chapters,
+                  pageCount: extractedEpub.pageCount,
+                  blobSha256: published.sha256,
+                  blobBytes: published.bytes,
+                }),
+              catch: (cause) => mapLibraryError("saveEpubEntry", cause),
+            });
+            return enrichEntry(entry);
+          }),
+        );
+      }
+
       staged = yield* Effect.tryPromise({
         try: (signal) =>
           stagePdfBlobFromStream({
@@ -589,7 +687,10 @@ const make = Effect.gen(function* () {
       if (entry === null || entry.blobSha256 === null) {
         return { _tag: "NotFound" };
       }
-      const filePath = resolveBlobPath(blobsDir, entry.blobSha256);
+      const filePath =
+        entry.kind === "epub"
+          ? resolveEpubBlobPath(blobsDir, entry.blobSha256)
+          : resolveBlobPath(blobsDir, entry.blobSha256);
       if (filePath === null || !blobExistsOnDisk(blobsDir, entry.blobSha256)) {
         return {
           _tag: "BlobMissing",
@@ -863,11 +964,13 @@ const make = Effect.gen(function* () {
       return {
         entryId: state.entryId,
         physicalPage: state.physicalPage,
+        locationJson: state.locationJson ?? null,
         paragraphs: [...state.paragraphs],
         questions: [...state.questions],
         insights: [...state.insights],
         preferences: { ...state.preferences },
         pages: [...state.pages],
+        chapters: [...(state.chapters ?? [])],
       };
     });
   });
@@ -876,7 +979,12 @@ const make = Effect.gen(function* () {
     "LibraryService.setReadingPosition",
   )(function* (input) {
     return yield* run("setReadingPosition", () => ({
-      physicalPage: database.setReadingPosition(input.entryId, input.physicalPage),
+      physicalPage: database.setReadingPosition(
+        input.entryId,
+        input.physicalPage,
+        input.locationJson,
+      ),
+      locationJson: input.locationJson ?? null,
     }));
   });
 
@@ -1754,6 +1862,145 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const withDatabase: LibraryService["Service"]["withDatabase"] = (operation, fn) =>
+    run(operation, () => fn(database));
+
+  const studyListTree: LibraryService["Service"]["studyListTree"] = Effect.fn(
+    "LibraryService.studyListTree",
+  )(function* () {
+    return yield* run("studyListTree", () => {
+      const tree = database.listStudyTree();
+      return {
+        subjects: [...tree.subjects],
+        plans: [...tree.plans],
+        modules: [...tree.modules],
+        items: tree.items.map((item) => ({
+          ...item,
+          entry: item.entry
+            ? {
+                ...item.entry,
+                tags: [...item.entry.tags],
+                matchedPages: [...item.entry.matchedPages],
+              }
+            : null,
+        })),
+        unfiledEntries: tree.unfiledEntries.map((entry) => ({
+          ...entry,
+          tags: [...entry.tags],
+          matchedPages: [...entry.matchedPages],
+        })),
+      };
+    });
+  });
+
+  const studyUpsertSubject: LibraryService["Service"]["studyUpsertSubject"] = Effect.fn(
+    "LibraryService.studyUpsertSubject",
+  )(function* (input) {
+    return yield* run("studyUpsertSubject", () => database.upsertStudySubject(input));
+  });
+
+  const studyUpsertPlan: LibraryService["Service"]["studyUpsertPlan"] = Effect.fn(
+    "LibraryService.studyUpsertPlan",
+  )(function* (input) {
+    return yield* run("studyUpsertPlan", () => database.upsertStudyPlan(input));
+  });
+
+  const studyUpsertModule: LibraryService["Service"]["studyUpsertModule"] = Effect.fn(
+    "LibraryService.studyUpsertModule",
+  )(function* (input) {
+    return yield* run("studyUpsertModule", () => database.upsertStudyModule(input));
+  });
+
+  const studyDeleteNode: LibraryService["Service"]["studyDeleteNode"] = Effect.fn(
+    "LibraryService.studyDeleteNode",
+  )(function* (input) {
+    return yield* run("studyDeleteNode", () => ({
+      deleted: database.deleteStudyNode(input.kind, input.id),
+    }));
+  });
+
+  const studyAddItem: LibraryService["Service"]["studyAddItem"] = Effect.fn(
+    "LibraryService.studyAddItem",
+  )(function* (input) {
+    let targetEntryId = input.entryId?.trim();
+    if (!targetEntryId && input.url) {
+      const existingByUrl = yield* run("studyFindByUrl", () => database.findEntryByUrl(input.url!));
+      if (existingByUrl) {
+        targetEntryId = existingByUrl.id;
+      } else {
+        const fetched = yield* fetchUrl({
+          url: input.url,
+          title: input.title,
+          note: input.note,
+          tags: input.tags ? [...input.tags] : undefined,
+          allowFallback: true,
+        });
+        targetEntryId = fetched.entry.id;
+      }
+    }
+    if (!targetEntryId) {
+      if (!input.title) {
+        return yield* new LibraryValidationError({
+          field: "title",
+          reason: "Provide entryId, url, or title to add a study item.",
+        });
+      }
+      const saved = yield* save({
+        kind: "note",
+        title: input.title,
+        body: input.body ?? "",
+        note: input.note ?? "",
+        tags: input.tags ? [...input.tags] : undefined,
+      });
+      targetEntryId = saved.id;
+    }
+
+    return yield* run("studyAddItem", () => {
+      const item = database.upsertStudyItemRecord({
+        moduleId: input.moduleId,
+        entryId: targetEntryId!,
+        addedFrom: input.addedFrom,
+        status: input.status,
+      });
+      return {
+        ...item,
+        entry: item.entry
+          ? {
+              ...item.entry,
+              tags: [...item.entry.tags],
+              matchedPages: [...item.entry.matchedPages],
+            }
+          : null,
+      };
+    });
+  });
+
+  const studyUpdateItem: LibraryService["Service"]["studyUpdateItem"] = Effect.fn(
+    "LibraryService.studyUpdateItem",
+  )(function* (input) {
+    return yield* run("studyUpdateItem", () => {
+      const item = database.updateStudyItemRecord(input);
+      return {
+        ...item,
+        entry: item.entry
+          ? {
+              ...item.entry,
+              tags: [...item.entry.tags],
+              matchedPages: [...item.entry.matchedPages],
+            }
+          : null,
+      };
+    });
+  });
+
+  const studyReorderItems: LibraryService["Service"]["studyReorderItems"] = Effect.fn(
+    "LibraryService.studyReorderItems",
+  )(function* (input) {
+    return yield* run("studyReorderItems", () => ({
+      updated: database.reorderStudyItems(input.moduleId, input.orderedItemIds),
+    }));
+  });
+
   return LibraryService.of({
     list,
     get,
@@ -1793,6 +2040,15 @@ const make = Effect.gen(function* () {
     runDueFeeds,
     runWorkHarvest,
     runBlobGc,
+    withDatabase,
+    studyListTree,
+    studyUpsertSubject,
+    studyUpsertPlan,
+    studyUpsertModule,
+    studyDeleteNode,
+    studyAddItem,
+    studyUpdateItem,
+    studyReorderItems,
   });
 });
 

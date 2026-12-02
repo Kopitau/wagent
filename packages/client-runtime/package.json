@@ -343,6 +343,14 @@
       "types": "./src/state/library.ts",
       "default": "./src/state/library.ts"
     },
+    "./state/study": {
+      "types": "./src/state/study.ts",
+      "default": "./src/state/study.ts"
+    },
+    "./state/intel": {
+      "types": "./src/state/intel.ts",
+      "default": "./src/state/intel.ts"
+    },
     "./state/wagent": {
       "types": "./src/state/wagent.ts",
       "default": "./src/state/wagent.ts"

@@ -67,6 +67,7 @@ import { installCommandPaletteCommands } from "./shortcuts/commandPaletteCommand
 import { registerOpenFavoriteEditorCommand } from "./components/chat/OpenInPickerShortcut";
 import { environmentThreadShells, threadEnvironment } from "./state/threads";
 import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "./threadRoutes";
+import { isStandaloneWagentWindow } from "./wagentWindow/openWagentWindow";
 
 /** Writes appearance settings onto the document, touching only the groups that changed. */
 function startClientAppearance(): void {
@@ -152,11 +153,19 @@ function windowTitleThreadStatus(
  */
 function startDocumentTitle(router: AppRouter): void {
   const readOnGuestPage = () => router.state.matches.some((match) => match.routeId === "/guest");
+  const readOnWagentWindow = () =>
+    router.state.location.pathname === "/wagent-window" ||
+    router.state.location.pathname.startsWith("/wagent-window/");
   let openThreadRef = readOpenThreadRef(router);
   let onGuestPage = readOnGuestPage();
+  let onWagentWindow = readOnWagentWindow();
   const write = () => {
     // GuestPage titles the tab after the shared thread.
     if (onGuestPage) return;
+    if (onWagentWindow) {
+      if (document.title !== "Wagent") document.title = "Wagent";
+      return;
+    }
     const thread =
       openThreadRef === null
         ? null
@@ -205,14 +214,17 @@ function startDocumentTitle(router: AppRouter): void {
   const updateOpenThread = () => {
     const next = readOpenThreadRef(router);
     const nextOnGuestPage = readOnGuestPage();
+    const nextOnWagentWindow = readOnWagentWindow();
     if (
       nextOnGuestPage === onGuestPage &&
+      nextOnWagentWindow === onWagentWindow &&
       (next && scopedThreadKey(next)) === (openThreadRef && scopedThreadKey(openThreadRef))
     ) {
       return;
     }
     openThreadRef = next;
     onGuestPage = nextOnGuestPage;
+    onWagentWindow = nextOnWagentWindow;
     watchOpenThread();
     write();
   };
@@ -275,48 +287,58 @@ export function startAppServices(): AppRouter {
 
   startClientAppearance();
   startI18n();
-  startDocumentTitle(router);
+  const standaloneWagent = isStandaloneWagentWindow();
+  if (standaloneWagent) {
+    // The standalone Wagent window owns its own lightweight lifecycle; skip main-window
+    // workspace shell streams, preview host, and thread notification coordinators.
+    document.title = "Wagent";
+  } else {
+    startDocumentTitle(router);
+  }
   startHostEnvironmentLookup();
   startEnvironmentThemeRepaint();
   startThemeBackground();
   startBrowserChromeThemeSync(router);
   startDefaultThemeAdoption();
-  startModelPreferencesMigration();
-  startAgentOpenedPreviews();
-  if (isElectron) startElectronBrowserHost();
-  startPreviewTitleRecording();
-  startBrowserProfileReporting();
-  installChatRouteCommands(router);
-  installCommandPaletteCommands(router);
-  registerOpenFavoriteEditorCommand();
-  startThreadOverlayRetention(router);
-  // Drafts promote as their server threads arrive, wherever the user is.
-  subscribeDraftThreadPromotion({
-    registry: appAtomRegistry,
-    threadShellAtom: environmentThreadShells.quietThreadShellAtom,
-    threadRefsAtom: environmentThreadShells.threadRefsAtom,
-  });
-  subscribeComposerDraftModelReconciliation({
-    registry: appAtomRegistry,
-    threadShellAtom: environmentThreadShells.threadShellAtom,
-    threadRefsAtom: environmentThreadShells.threadRefsAtom,
-    shellStateAtom: environmentShell.stateAtom,
-    pendingThreadIdsAtom: threadEnvironment.pendingThreadIdsAtom,
-  });
-  startMainAppLocationTracking(router);
-  startWorkspaceFocus(router);
-  startBackgroundThreadAnnouncements(appAtomRegistry, router);
-  startThreadVisitedMigration(appAtomRegistry);
   startSshPasswordPromptQueue();
-
-  startKeybindingsUpdateToasts();
   startSlowRpcRequestToasts();
-  startHostFreezeToasts();
-  startLegacyThreadMigrationToast();
-  startPermissionUpdateNotices(router);
-  startThreadNotifications(appAtomRegistry, router);
-  startGuideRunNotifications(appAtomRegistry, router);
-  if (isElectron) startDesktopUpdateLaunchNotice();
+
+  if (!standaloneWagent) {
+    startModelPreferencesMigration();
+    startAgentOpenedPreviews();
+    if (isElectron) startElectronBrowserHost();
+    startPreviewTitleRecording();
+    startBrowserProfileReporting();
+    installChatRouteCommands(router);
+    installCommandPaletteCommands(router);
+    registerOpenFavoriteEditorCommand();
+    startThreadOverlayRetention(router);
+    // Drafts promote as their server threads arrive, wherever the user is.
+    subscribeDraftThreadPromotion({
+      registry: appAtomRegistry,
+      threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+      threadRefsAtom: environmentThreadShells.threadRefsAtom,
+    });
+    subscribeComposerDraftModelReconciliation({
+      registry: appAtomRegistry,
+      threadShellAtom: environmentThreadShells.threadShellAtom,
+      threadRefsAtom: environmentThreadShells.threadRefsAtom,
+      shellStateAtom: environmentShell.stateAtom,
+      pendingThreadIdsAtom: threadEnvironment.pendingThreadIdsAtom,
+    });
+    startMainAppLocationTracking(router);
+    startWorkspaceFocus(router);
+    startBackgroundThreadAnnouncements(appAtomRegistry, router);
+    startThreadVisitedMigration(appAtomRegistry);
+
+    startKeybindingsUpdateToasts();
+    startHostFreezeToasts();
+    startLegacyThreadMigrationToast();
+    startPermissionUpdateNotices(router);
+    startThreadNotifications(appAtomRegistry, router);
+    startGuideRunNotifications(appAtomRegistry, router);
+    if (isElectron) startDesktopUpdateLaunchNotice();
+  }
 
   return router;
 }

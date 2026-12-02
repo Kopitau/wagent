@@ -60,6 +60,8 @@ import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderR
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as LibraryService from "./library/LibraryService.ts";
+import * as IntelService from "./intel/IntelService.ts";
+import * as ZhaoxiRelayWorker from "./intel/ZhaoxiRelayWorker.ts";
 import * as ReadingAiRunner from "./library/ReadingAiRunner.ts";
 import * as LibraryHttp from "./library/http.ts";
 import * as WagentService from "./wagent/WagentService.ts";
@@ -931,6 +933,8 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
+  // Polls configured VPS Zhaoxi relay queue so mobile requests execute on Mac AgentHarness.
+  ZhaoxiRelayWorker.layer,
 ).pipe(
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
@@ -946,9 +950,10 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(
     Layer.mergeAll(
       LibraryService.layer,
+      IntelService.layer.pipe(Layer.provide(LibraryService.layer)),
       WagentService.layer.pipe(Layer.provide(LibraryService.layer)),
     ).pipe(
-      Layer.provide(ReadingAiRunner.layer.pipe(Layer.provide(ProcessRunner.layer))),
+      Layer.provideMerge(ReadingAiRunner.layer.pipe(Layer.provide(ProcessRunner.layer))),
       Layer.provide(WkbBridgeService.layer),
     ),
   ),

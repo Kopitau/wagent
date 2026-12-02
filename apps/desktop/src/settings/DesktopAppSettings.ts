@@ -32,6 +32,8 @@ export interface DesktopSettings {
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
   readonly mainWindowMaximized: boolean;
+  readonly wagentWindowBounds?: DesktopWindowBounds | null;
+  readonly wagentWindowMaximized?: boolean;
   readonly serverExposureMode: DesktopServerExposureMode;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
@@ -67,6 +69,14 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
   width: 1100,
   height: 780,
 } as const;
+export const MIN_WAGENT_WINDOW_SIZE = {
+  width: 680,
+  height: 520,
+} as const;
+export const DEFAULT_WAGENT_WINDOW_SIZE = {
+  width: 1240,
+  height: 840,
+} as const;
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   localEnvironmentEnabled: true,
@@ -100,6 +110,8 @@ const DesktopSettingsDocument = Schema.Struct({
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
   mainWindowMaximized: optionalReadableKey(Schema.Boolean),
+  wagentWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
+  wagentWindowMaximized: optionalReadableKey(Schema.Boolean),
   serverExposureMode: optionalReadableKey(DesktopServerExposureModeSchema),
   tailscaleServeEnabled: optionalReadableKey(Schema.Boolean),
   tailscaleServePort: optionalReadableKey(Schema.Number),
@@ -160,6 +172,10 @@ export class DesktopAppSettings extends Context.Service<
       bounds: DesktopWindowBounds,
       isMaximized: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setWagentWindowBounds?: (
+      bounds: DesktopWindowBounds,
+      isMaximized: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setServerExposureMode: (
       mode: DesktopServerExposureMode,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
@@ -214,6 +230,7 @@ function normalizeDesktopSettingsDocument(
 ): DesktopSettings {
   const defaultSettings = resolveDefaultDesktopSettings(appVersion);
   const mainWindowBounds = normalizeMainWindowBounds(parsed.mainWindowBounds);
+  const wagentWindowBounds = normalizeMainWindowBounds(parsed.wagentWindowBounds);
   const parsedUpdateChannel = Option.fromNullishOr(parsed.updateChannel);
   const isLegacySettings = parsed.updateChannelConfiguredByUser === undefined;
   const updateChannelConfiguredByUser =
@@ -229,6 +246,12 @@ function normalizeDesktopSettingsDocument(
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
+    ...(wagentWindowBounds !== null
+      ? {
+          wagentWindowBounds,
+          wagentWindowMaximized: parsed.wagentWindowMaximized === true,
+        }
+      : {}),
     serverExposureMode:
       parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
@@ -261,6 +284,12 @@ function toDesktopSettingsDocument(
   }
   if (settings.mainWindowMaximized) {
     document.mainWindowMaximized = true;
+  }
+  if (settings.wagentWindowBounds !== undefined && settings.wagentWindowBounds !== null) {
+    document.wagentWindowBounds = settings.wagentWindowBounds;
+  }
+  if (settings.wagentWindowMaximized) {
+    document.wagentWindowMaximized = true;
   }
   if (settings.serverExposureMode !== defaults.serverExposureMode) {
     document.serverExposureMode = settings.serverExposureMode;
@@ -315,6 +344,24 @@ function setMainWindowBounds(
         ...settings,
         mainWindowBounds: bounds,
         mainWindowMaximized: isMaximized,
+      };
+}
+
+function setWagentWindowBounds(
+  settings: DesktopSettings,
+  bounds: DesktopWindowBounds,
+  isMaximized: boolean,
+): DesktopSettings {
+  const existingBounds = settings.wagentWindowBounds ?? null;
+  const existingMaximized = settings.wagentWindowMaximized === true;
+  return existingBounds !== null &&
+    desktopWindowBoundsEquivalence(existingBounds, bounds) &&
+    existingMaximized === isMaximized
+    ? settings
+    : {
+        ...settings,
+        wagentWindowBounds: bounds,
+        wagentWindowMaximized: isMaximized,
       };
 }
 
@@ -562,6 +609,19 @@ export const make = Effect.gen(function* () {
         return yield* persist((settings) => setMainWindowBounds(settings, bounds, isMaximized));
       },
     ),
+    setWagentWindowBounds: Effect.fn("desktop.settings.setWagentWindowBounds")(
+      function* (bounds, isMaximized) {
+        yield* Effect.annotateCurrentSpan({
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+          isMaximized,
+        });
+
+        return yield* persist((settings) => setWagentWindowBounds(settings, bounds, isMaximized));
+      },
+    ),
     setServerExposureMode: Effect.fn("desktop.settings.setServerExposureMode")(function* (mode) {
       yield* Effect.annotateCurrentSpan({ mode });
 
@@ -633,6 +693,11 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         setMainWindowBounds: Effect.fn("DesktopAppSettings.setMainWindowBounds")(
           function (bounds, isMaximized) {
             return update((settings) => setMainWindowBounds(settings, bounds, isMaximized));
+          },
+        ),
+        setWagentWindowBounds: Effect.fn("DesktopAppSettings.setWagentWindowBounds")(
+          function (bounds, isMaximized) {
+            return update((settings) => setWagentWindowBounds(settings, bounds, isMaximized));
           },
         ),
         setServerExposureMode: Effect.fn("DesktopAppSettings.setServerExposureMode")(

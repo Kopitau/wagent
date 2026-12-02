@@ -1108,6 +1108,77 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
+export const DesktopWindowRoleSchema = Schema.Literals(["main", "wagent"]);
+export type DesktopWindowRole = typeof DesktopWindowRoleSchema.Type;
+
+export const DesktopOpenWagentWindowInputSchema = Schema.UndefinedOr(
+  Schema.Struct({
+    path: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(2048))),
+  }),
+);
+export type DesktopOpenWagentWindowInput = typeof DesktopOpenWagentWindowInputSchema.Type;
+
+export const WagentBridgeStatusKindSchema = Schema.Literals(["idle", "sync", "ok", "warn", "err"]);
+export type WagentBridgeStatusKind = typeof WagentBridgeStatusKindSchema.Type;
+
+export const DesktopWagentStatusPayloadSchema = Schema.Struct({
+  state: WagentBridgeStatusKindSchema,
+  pendingApprovals: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  activeTasks: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  label: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+  updatedAt: Schema.String,
+});
+export type DesktopWagentStatusPayload = typeof DesktopWagentStatusPayloadSchema.Type;
+
+export const DesktopMainActiveContextSchema = Schema.Struct({
+  environmentId: EnvironmentId,
+  projectId: Schema.NullOr(TrimmedNonEmptyString),
+  projectTitle: Schema.NullOr(Schema.String),
+  threadId: Schema.NullOr(TrimmedNonEmptyString),
+  threadTitle: Schema.NullOr(Schema.String),
+  updatedAt: Schema.String,
+});
+export type DesktopMainActiveContext = typeof DesktopMainActiveContextSchema.Type;
+
+export const DesktopWagentHandoffContextRefSchema = Schema.Struct({
+  kind: Schema.Literals(["library-entry", "intel-item"]),
+  id: TrimmedNonEmptyString,
+  title: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(500))),
+  anchors: Schema.optionalKey(Schema.Array(Schema.String.check(Schema.isMaxLength(256)))),
+});
+export type DesktopWagentHandoffContextRef = typeof DesktopWagentHandoffContextRefSchema.Type;
+
+export const DesktopWagentHandoffTargetSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("new-thread"),
+    environmentId: EnvironmentId,
+    projectId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("active-thread"),
+    environmentId: EnvironmentId,
+    threadId: TrimmedNonEmptyString,
+  }),
+]);
+export type DesktopWagentHandoffTarget = typeof DesktopWagentHandoffTargetSchema.Type;
+
+export const DesktopWagentHandoffRequestSchema = Schema.Struct({
+  handoffId: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  target: DesktopWagentHandoffTargetSchema,
+  prompt: Schema.String.check(Schema.isMaxLength(200_000)),
+  contextRefs: Schema.Array(DesktopWagentHandoffContextRefSchema),
+  focus: Schema.Boolean,
+});
+export type DesktopWagentHandoffRequest = typeof DesktopWagentHandoffRequestSchema.Type;
+
+export const DesktopWagentHandoffAckSchema = Schema.Struct({
+  handoffId: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  ok: Schema.Boolean,
+  threadId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  error: Schema.optionalKey(Schema.String),
+});
+export type DesktopWagentHandoffAck = typeof DesktopWagentHandoffAckSchema.Type;
+
 export interface DesktopBridge {
   getAppBranding: () => DesktopAppBranding | null;
   /** `null` until the desktop host has read the login shell's environment; ask again later. */
@@ -1251,6 +1322,27 @@ export interface DesktopBridge {
     prepare: (locale: string) => Promise<DesktopAppleSpeechResult>;
     transcribe: (input: { locale: string; pcm: Uint8Array }) => Promise<DesktopAppleSpeechResult>;
   };
+  /** Role of the current Electron BrowserWindow (`"main"` or `"wagent"`). */
+  getWindowRole?: () => DesktopWindowRole;
+  /** Opens or focuses the standalone Wagent window, optionally navigating to `path`. */
+  openWagentWindow?: (input?: DesktopOpenWagentWindowInput) => Promise<void>;
+  /** Fires in the Wagent window when `openWagentWindow({ path })` requests navigation. */
+  onWagentWindowNavigate?: (listener: (path: string) => void) => () => void;
+  /** Mirrors Wagent VPS bridge status across windows (for T3 sidebar status dot). */
+  broadcastWagentStatus?: (status: DesktopWagentStatusPayload) => Promise<void>;
+  getWagentStatus?: () => Promise<DesktopWagentStatusPayload | null>;
+  onWagentStatus?: (listener: (status: DesktopWagentStatusPayload) => void) => () => void;
+  /** Reports the main T3 Code window's active thread/project context for Send-to-T3 handoff. */
+  reportMainActiveContext?: (context: DesktopMainActiveContext | null) => Promise<void>;
+  getMainActiveContext?: () => Promise<DesktopMainActiveContext | null>;
+  onMainActiveContext?: (
+    listener: (context: DesktopMainActiveContext | null) => void,
+  ) => () => void;
+  /** Sends a one-way draft handoff from the Wagent window to the T3 Code main window. */
+  handoffToMain?: (request: DesktopWagentHandoffRequest) => Promise<DesktopWagentHandoffAck>;
+  setHandoffReady?: (ready: boolean) => Promise<void>;
+  onHandoff?: (listener: (request: DesktopWagentHandoffRequest) => void) => () => void;
+  ackHandoff?: (ack: DesktopWagentHandoffAck) => Promise<void>;
 }
 
 /** Renderer callback invoked by Electron with a fresh user gesture before display-media capture. */

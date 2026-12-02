@@ -9,9 +9,10 @@ vi.mock("electron", () => ({}));
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopIpc from "./DesktopIpc.ts";
 
-it.effect("answers only the main window's top frame", () =>
+it.effect("answers only the main or wagent window's top frame", () =>
   Effect.gen(function* () {
     const mainFrame = {};
+    const wagentFrame = {};
     const invoke = new Map<string, DesktopIpc.DesktopIpcHandleListener>();
     const sync = new Map<string, DesktopIpc.DesktopIpcSyncListener>();
     const ipc = yield* DesktopIpc.DesktopIpc.pipe(
@@ -27,6 +28,9 @@ it.effect("answers only the main window's top frame", () =>
               main: Effect.succeedSome({
                 webContents: { id: 1, mainFrame },
               } as unknown as Electron.BrowserWindow),
+              wagent: Effect.succeedSome({
+                webContents: { id: 3, mainFrame: wagentFrame },
+              } as unknown as Electron.BrowserWindow),
             }),
           ),
         ),
@@ -40,10 +44,15 @@ it.effect("answers only the main window's top frame", () =>
         handler: () => Effect.succeed("secret"),
       }),
     );
-    yield* ipc.handleSync({ channel: "token-sync", handler: () => Effect.succeed("secret") });
+    yield* ipc.handleSync({
+      channel: "token-sync",
+      handler: (event) => Effect.succeed(`secret:${event?.sender.id ?? "none"}`),
+    });
 
     const senders = {
       app: { sender: { id: 1 }, senderFrame: mainFrame },
+      wagent: { sender: { id: 3 }, senderFrame: wagentFrame },
+      wagentSubframe: { sender: { id: 3 }, senderFrame: {} },
       appSubframe: { sender: { id: 1 }, senderFrame: {} },
       previewGuest: { sender: { id: 2 }, senderFrame: {} },
     };
@@ -59,7 +68,9 @@ it.effect("answers only the main window's top frame", () =>
       ];
     }
     assert.deepEqual(results, {
-      app: ["secret", "secret"],
+      app: ["secret", "secret:1"],
+      wagent: ["secret", "secret:3"],
+      wagentSubframe: ["rejected", undefined],
       appSubframe: ["rejected", undefined],
       previewGuest: ["rejected", undefined],
     });

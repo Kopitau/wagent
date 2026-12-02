@@ -34,9 +34,20 @@ import {
   type ComposeLibraryDraftResult,
   type DeleteLibraryEntryInput,
   type DeleteLibraryEntryResult,
+  type DeleteStudyNodeKind,
   type ImportTextFileInput,
   type IngestLibraryFeedItemInput,
   type IngestLibraryFeedItemResult,
+  type IntelBriefRecord,
+  type IntelCategory,
+  type IntelDirectorMessageRecord,
+  type IntelItemRecord,
+  type IntelPortalRecord,
+  type IntelPortalStatus,
+  type IntelProfilePatchRecord,
+  type IntelProfileRecord,
+  type IntelProfileRevisionSummaryRecord,
+  type LibraryBookChapter,
   type LibraryDailyAiBudgetAttempt,
   type LibraryEntry,
   type LibraryEntryKind,
@@ -58,11 +69,24 @@ import {
   type ListLibraryEntriesInput,
   type ListLibraryEntriesResult,
   type SaveLibraryEntryInput,
+  type StudyItem,
+  type StudyModule,
+  type StudyPlan,
+  type StudySubject,
+  type StudyTree,
   type UpdateLibraryEntryInput,
+  type UpdateStudyItemRecordInput,
+  type UpsertIntelItemRecordInput,
+  type UpsertIntelPortalRecordInput,
   type UpsertLibraryFeedInput,
   type UpsertReadingParagraphInput,
   type UpsertReadingQuestionInput,
+  type UpsertStudyItemRecordInput,
+  type UpsertStudyModuleInput,
+  type UpsertStudyPlanInput,
+  type UpsertStudySubjectInput,
 } from "../types.ts";
+import { createWagentStorageMethods, migrateWagentWindowTables } from "./wagentStorage.ts";
 import {
   normalizeLibraryBody,
   normalizeLibraryNote,
@@ -74,7 +98,7 @@ import {
   validateTextImportFile,
 } from "../validation.ts";
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const MAX_QUERY_TERMS = 8;
 const MAX_MATCHED_PAGES_PER_SUMMARY = 8;
 const VALID_PAGE_STATUSES: ReadonlySet<string> = new Set(LIBRARY_PAGE_EXTRACTION_STATUSES);
@@ -131,6 +155,8 @@ export interface LibraryDatabase {
   readonly saveEntry: (input: SaveLibraryEntryInput) => LibraryEntry;
   readonly importTextFile: (input: ImportTextFileInput) => LibraryEntry;
   readonly getEntry: (id: string) => LibraryEntry | null;
+  readonly findEntryByUrl: (url: string) => LibraryEntry | null;
+  readonly getEntryChapters: (entryId: string) => ReadonlyArray<LibraryBookChapter>;
   readonly getEntryPages: (
     entryId: string,
     range?: { readonly pageStart?: number | undefined; readonly pageEnd?: number | undefined },
@@ -154,7 +180,11 @@ export interface LibraryDatabase {
     entryId: string,
     options?: { readonly includePages?: boolean | undefined },
   ) => LibraryReadingState;
-  readonly setReadingPosition: (entryId: string, physicalPage: number) => number;
+  readonly setReadingPosition: (
+    entryId: string,
+    physicalPage: number,
+    locationJson?: string | null,
+  ) => number;
   readonly upsertReadingParagraph: (input: UpsertReadingParagraphInput) => LibraryReadingParagraph;
   readonly upsertReadingQuestion: (input: UpsertReadingQuestionInput) => LibraryReadingQuestion;
   readonly deleteReadingQuestion: (entryId: string, questionId: string) => boolean;
@@ -200,6 +230,75 @@ export interface LibraryDatabase {
     usageDate?: string,
     feedId?: string,
   ) => LibraryDailyAiBudgetAttempt;
+  readonly listStudyTree: () => StudyTree;
+  readonly upsertStudySubject: (input: UpsertStudySubjectInput) => StudySubject;
+  readonly upsertStudyPlan: (input: UpsertStudyPlanInput) => StudyPlan;
+  readonly upsertStudyModule: (input: UpsertStudyModuleInput) => StudyModule;
+  readonly deleteStudyNode: (kind: DeleteStudyNodeKind, id: string) => boolean;
+  readonly upsertStudyItemRecord: (input: UpsertStudyItemRecordInput) => StudyItem;
+  readonly updateStudyItemRecord: (input: UpdateStudyItemRecordInput) => StudyItem;
+  readonly reorderStudyItems: (moduleId: string, orderedItemIds: ReadonlyArray<string>) => number;
+  readonly ensureIntelSeeded: () => void;
+  readonly listIntelPortals: () => ReadonlyArray<IntelPortalRecord>;
+  readonly getIntelPortal: (id: string) => IntelPortalRecord | null;
+  readonly upsertIntelPortal: (input: UpsertIntelPortalRecordInput) => IntelPortalRecord;
+  readonly toggleIntelPortal: (id: string, enabled: boolean) => IntelPortalRecord;
+  readonly deleteIntelPortal: (id: string) => boolean;
+  readonly recordIntelPortalRun: (input: {
+    readonly id: string;
+    readonly status: IntelPortalStatus;
+    readonly error: string | null;
+    readonly fetchedCount: number;
+  }) => IntelPortalRecord;
+  readonly getIntelProfile: () => IntelProfileRecord;
+  readonly listIntelProfileRevisions: () => ReadonlyArray<IntelProfileRevisionSummaryRecord>;
+  readonly applyIntelProfilePatch: (input: {
+    readonly baseRevision: number;
+    readonly patch: IntelProfilePatchRecord;
+    readonly messageId?: string | undefined;
+  }) => {
+    readonly profile: IntelProfileRecord;
+    readonly revisions: ReadonlyArray<IntelProfileRevisionSummaryRecord>;
+    readonly portals: ReadonlyArray<IntelPortalRecord>;
+    readonly updatedMessage: IntelDirectorMessageRecord | null;
+  };
+  readonly rollbackIntelProfile: (targetRevision: number) => {
+    readonly profile: IntelProfileRecord;
+    readonly revisions: ReadonlyArray<IntelProfileRevisionSummaryRecord>;
+  };
+  readonly upsertIntelItems: (
+    items: ReadonlyArray<UpsertIntelItemRecordInput>,
+  ) => ReadonlyArray<IntelItemRecord>;
+  readonly listIntelItems: (options?: {
+    readonly category?: IntelCategory | undefined;
+    readonly includeDismissed?: boolean | undefined;
+    readonly limit?: number | undefined;
+  }) => ReadonlyArray<IntelItemRecord>;
+  readonly getIntelItem: (id: string) => IntelItemRecord | null;
+  readonly updateIntelItemState: (input: {
+    readonly id: string;
+    readonly dismissed?: boolean | undefined;
+    readonly savedEntryId?: string | null | undefined;
+    readonly savedToModuleId?: string | null | undefined;
+    readonly markSentToT3?: boolean | undefined;
+  }) => IntelItemRecord;
+  readonly saveIntelBrief: (input: {
+    readonly profileRevision: number;
+    readonly headline: string;
+    readonly overviewBullets: ReadonlyArray<string>;
+    readonly itemIds: ReadonlyArray<string>;
+    readonly filteredCount: number;
+    readonly modelId: string;
+  }) => IntelBriefRecord;
+  readonly getLatestIntelBrief: () => IntelBriefRecord | null;
+  readonly appendIntelDirectorMessage: (input: {
+    readonly role: "user" | "assistant";
+    readonly content: string;
+    readonly proposedPatch?: IntelProfilePatchRecord | null | undefined;
+    readonly patchStatus?: "none" | "pending" | "applied" | "ignored" | undefined;
+  }) => IntelDirectorMessageRecord;
+  readonly listIntelDirectorMessages: (limit?: number) => ReadonlyArray<IntelDirectorMessageRecord>;
+  readonly ignoreIntelDirectorProposal: (messageId: string) => IntelDirectorMessageRecord | null;
 }
 
 function parseTagsJson(raw: string): ReadonlyArray<string> {
@@ -453,6 +552,7 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
           CREATE TABLE IF NOT EXISTS reading_positions (
             entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
             physical_page INTEGER NOT NULL CHECK (physical_page >= 1),
+            location_json TEXT,
             updated_at TEXT NOT NULL
           ) STRICT;
 
@@ -555,9 +655,9 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
             count INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
           ) STRICT;
-
-          PRAGMA user_version = ${SCHEMA_VERSION};
         `);
+        migrateWagentWindowTables(db);
+        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
       });
     }
 
@@ -635,6 +735,61 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
       const row = selectEntryByIdStmt.get(trimmedId) as EntryRow | undefined;
       return row ? rowToEntry(row) : null;
     };
+
+    const findEntryByUrl = (rawUrl: string): LibraryEntry | null => {
+      const normalized = normalizeLibraryUrl(rawUrl);
+      if (!normalized) return null;
+      const found = selectEntryIdByUrlStmt.get(normalized) as { readonly id: string } | undefined;
+      return found ? getEntry(found.id) : null;
+    };
+
+    const listAllEntrySummaries = (): ReadonlyArray<LibraryEntrySummary> => {
+      const rows = db
+        .prepare(
+          `SELECT
+             e.id,
+             e.kind,
+             e.title,
+             e.url,
+             e.tags_json,
+             substr(e.body, 1, ${LIBRARY_SNIPPET_MAX_CHARS + 40}) AS body_snippet,
+             substr(e.note, 1, ${LIBRARY_SNIPPET_MAX_CHARS + 40}) AS note_snippet,
+             e.page_count,
+             e.created_at,
+             e.updated_at,
+             e.revision
+           FROM entries e
+           ORDER BY e.updated_at DESC, e.rowid DESC
+           LIMIT 500`,
+        )
+        .all() as unknown as ReadonlyArray<SummaryRow>;
+      return rows.map((row) => ({
+        id: row.id,
+        kind: row.kind as LibraryEntryKind,
+        title: row.title,
+        url: row.url,
+        tags: parseTagsJson(row.tags_json),
+        snippet: clampSnippet(row.body_snippet),
+        notePreview: clampSnippet(row.note_snippet),
+        matchedPages: [],
+        pageCount: row.page_count,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        revision: row.revision,
+      }));
+    };
+
+    const wagentStorage = createWagentStorageMethods({
+      db,
+      now,
+      runInImmediateTransaction: (fn) => runInImmediateTransaction(db, fn),
+      requireEntryExists: (id) => {
+        const existing = getEntry(id);
+        if (!existing) throw new LibraryNotFoundError(id);
+        return existing;
+      },
+      listAllEntrySummaries,
+    });
 
     const getEntryPages = (
       entryId: string,
@@ -716,6 +871,7 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
           for (const page of pages) {
             insertPageStmt.run(id, page.physicalPage, page.text, page.extractionStatus);
           }
+          wagentStorage.insertEntryChapters(id, input.chapters);
         });
       } catch (error) {
         if (error instanceof LibraryDuplicateUrlError) throw error;
@@ -1221,8 +1377,10 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
     ): LibraryReadingState => {
       requireEntryExists(entryId);
       const posRow = db
-        .prepare("SELECT physical_page FROM reading_positions WHERE entry_id = ?")
-        .get(entryId) as { readonly physical_page: number } | undefined;
+        .prepare("SELECT physical_page, location_json FROM reading_positions WHERE entry_id = ?")
+        .get(entryId) as
+        | { readonly physical_page: number; readonly location_json: string | null }
+        | undefined;
 
       const paragraphRows = db
         .prepare(
@@ -1301,6 +1459,7 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
       return {
         entryId,
         physicalPage: posRow?.physical_page ?? 1,
+        locationJson: posRow?.location_json ?? null,
         paragraphs: paragraphRows.map((row) => ({
           entryId: row.entry_id,
           physicalPage: row.physical_page,
@@ -1340,10 +1499,15 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
         })),
         preferences,
         pages: options?.includePages === false ? [] : getEntryPages(entryId),
+        chapters: options?.includePages === false ? [] : wagentStorage.getEntryChapters(entryId),
       };
     };
 
-    const setReadingPosition = (entryId: string, physicalPage: number): number => {
+    const setReadingPosition = (
+      entryId: string,
+      physicalPage: number,
+      locationJson?: string | null,
+    ): number => {
       const entry = requireEntryExists(entryId);
       const clamped = Math.max(
         1,
@@ -1351,13 +1515,24 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
       );
       const timestamp = now().toISOString();
       runInImmediateTransaction(db, () => {
-        db.prepare(
-          `INSERT INTO reading_positions (entry_id, physical_page, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(entry_id) DO UPDATE SET
-             physical_page = excluded.physical_page,
-             updated_at = excluded.updated_at`,
-        ).run(entryId, clamped, timestamp);
+        if (locationJson !== undefined) {
+          db.prepare(
+            `INSERT INTO reading_positions (entry_id, physical_page, location_json, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(entry_id) DO UPDATE SET
+               physical_page = excluded.physical_page,
+               location_json = excluded.location_json,
+               updated_at = excluded.updated_at`,
+          ).run(entryId, clamped, locationJson ? locationJson.slice(0, 4_000) : null, timestamp);
+        } else {
+          db.prepare(
+            `INSERT INTO reading_positions (entry_id, physical_page, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(entry_id) DO UPDATE SET
+               physical_page = excluded.physical_page,
+               updated_at = excluded.updated_at`,
+          ).run(entryId, clamped, timestamp);
+        }
       });
       return clamped;
     };
@@ -2262,6 +2437,8 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
       saveEntry,
       importTextFile,
       getEntry,
+      findEntryByUrl,
+      getEntryChapters: wagentStorage.getEntryChapters,
       getEntryPages,
       countBlobReferences,
       listReferencedBlobSha256s,
@@ -2290,6 +2467,34 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
       recordFeedRun,
       getDailyAiUsageCount,
       consumeDailyAiBudget,
+      listStudyTree: wagentStorage.listStudyTree,
+      upsertStudySubject: wagentStorage.upsertStudySubject,
+      upsertStudyPlan: wagentStorage.upsertStudyPlan,
+      upsertStudyModule: wagentStorage.upsertStudyModule,
+      deleteStudyNode: wagentStorage.deleteStudyNode,
+      upsertStudyItemRecord: wagentStorage.upsertStudyItemRecord,
+      updateStudyItemRecord: wagentStorage.updateStudyItemRecord,
+      reorderStudyItems: wagentStorage.reorderStudyItems,
+      ensureIntelSeeded: wagentStorage.ensureIntelSeeded,
+      listIntelPortals: wagentStorage.listIntelPortals,
+      getIntelPortal: wagentStorage.getIntelPortal,
+      upsertIntelPortal: wagentStorage.upsertIntelPortal,
+      toggleIntelPortal: wagentStorage.toggleIntelPortal,
+      deleteIntelPortal: wagentStorage.deleteIntelPortal,
+      recordIntelPortalRun: wagentStorage.recordIntelPortalRun,
+      getIntelProfile: wagentStorage.getIntelProfile,
+      listIntelProfileRevisions: wagentStorage.listIntelProfileRevisions,
+      applyIntelProfilePatch: wagentStorage.applyIntelProfilePatch,
+      rollbackIntelProfile: wagentStorage.rollbackIntelProfile,
+      upsertIntelItems: wagentStorage.upsertIntelItems,
+      listIntelItems: wagentStorage.listIntelItems,
+      getIntelItem: wagentStorage.getIntelItem,
+      updateIntelItemState: wagentStorage.updateIntelItemState,
+      saveIntelBrief: wagentStorage.saveIntelBrief,
+      getLatestIntelBrief: wagentStorage.getLatestIntelBrief,
+      appendIntelDirectorMessage: wagentStorage.appendIntelDirectorMessage,
+      listIntelDirectorMessages: wagentStorage.listIntelDirectorMessages,
+      ignoreIntelDirectorProposal: wagentStorage.ignoreIntelDirectorProposal,
     };
   } catch (error) {
     if (!closed) {

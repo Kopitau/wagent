@@ -234,6 +234,15 @@ export const LibraryEntryPageContract = Schema.Struct({
 });
 export type LibraryEntryPageContract = typeof LibraryEntryPageContract.Type;
 
+export const LibraryBookChapterContract = Schema.Struct({
+  chapterIndex: PositiveInt,
+  cfi: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  title: Schema.String.check(Schema.isMaxLength(300)),
+  href: Schema.String.check(Schema.isMaxLength(512)),
+  text: Schema.String,
+});
+export type LibraryBookChapterContract = typeof LibraryBookChapterContract.Type;
+
 export const LibraryReadingParagraphContract = Schema.Struct({
   entryId: LibraryEntryId,
   physicalPage: PositiveInt,
@@ -286,22 +295,26 @@ export type LibraryGetReadingStateInput = typeof LibraryGetReadingStateInput.Typ
 export const LibraryReadingStateResult = Schema.Struct({
   entryId: LibraryEntryId,
   physicalPage: PositiveInt,
+  locationJson: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxLength(4_000)))),
   paragraphs: Schema.Array(LibraryReadingParagraphContract),
   questions: Schema.Array(LibraryReadingQuestionContract),
   insights: Schema.Array(LibraryReadingInsightContract),
   preferences: Schema.Record(Schema.String, Schema.String),
   pages: Schema.Array(LibraryEntryPageContract),
+  chapters: Schema.optional(Schema.Array(LibraryBookChapterContract)),
 });
 export type LibraryReadingStateResult = typeof LibraryReadingStateResult.Type;
 
 export const LibrarySetReadingPositionInput = Schema.Struct({
   entryId: LibraryEntryId,
   physicalPage: PositiveInt,
+  locationJson: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxLength(4_000)))),
 });
 export type LibrarySetReadingPositionInput = typeof LibrarySetReadingPositionInput.Type;
 
 export const LibrarySetReadingPositionResult = Schema.Struct({
   physicalPage: PositiveInt,
+  locationJson: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxLength(4_000)))),
 });
 export type LibrarySetReadingPositionResult = typeof LibrarySetReadingPositionResult.Type;
 

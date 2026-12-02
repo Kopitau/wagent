@@ -1,5 +1,6 @@
 import type {
   DesktopBridge,
+  DesktopMainActiveContext,
   DesktopPreviewAnnotationVoiceEvent,
   DesktopPreviewFindResultEvent,
   DesktopPreviewOpenLinkEvent,
@@ -7,6 +8,9 @@ import type {
   DesktopPreviewRecordingInputEvent,
   DesktopPreviewTabState,
   DesktopSnapShotEvent,
+  DesktopWagentHandoffRequest,
+  DesktopWagentStatusPayload,
+  DesktopWindowRole,
 } from "@t3tools/contracts";
 import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
@@ -43,8 +47,11 @@ try {
   }
 } catch {}
 
-// oxlint-disable-next-line t3code/no-global-process-runtime -- Electron exposes the client platform in its sandboxed preload process.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Electron exposes the client platform and window arguments in its sandboxed preload process.
 const clientPlatform = process.platform;
+const windowRole: DesktopWindowRole = process.argv.includes("--t3-window-role=wagent")
+  ? "wagent"
+  : "main";
 
 if (clientPlatform === "darwin") {
   // Native buttons ignore Chromium zoom; reserve native points even after reload.
@@ -570,4 +577,54 @@ contextBridge.exposeInMainWorld("desktopBridge", {
         ipcRenderer.removeListener(IpcChannels.PREVIEW_FIND_RESULT_CHANNEL, wrappedListener);
     },
   },
+  getWindowRole: () => windowRole,
+  openWagentWindow: (input) => ipcRenderer.invoke(IpcChannels.OPEN_WAGENT_WINDOW_CHANNEL, input),
+  onWagentWindowNavigate: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, path: unknown) => {
+      if (typeof path === "string") listener(path);
+    };
+    ipcRenderer.on(IpcChannels.WAGENT_WINDOW_NAVIGATE_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.WAGENT_WINDOW_NAVIGATE_CHANNEL, wrappedListener);
+    };
+  },
+  broadcastWagentStatus: (status) =>
+    ipcRenderer.invoke(IpcChannels.WAGENT_STATUS_BROADCAST_CHANNEL, status),
+  getWagentStatus: () => ipcRenderer.invoke(IpcChannels.GET_WAGENT_STATUS_CHANNEL),
+  onWagentStatus: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, status: unknown) => {
+      if (typeof status !== "object" || status === null) return;
+      listener(status as DesktopWagentStatusPayload);
+    };
+    ipcRenderer.on(IpcChannels.WAGENT_STATUS_BROADCAST_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.WAGENT_STATUS_BROADCAST_CHANNEL, wrappedListener);
+    };
+  },
+  reportMainActiveContext: (context) =>
+    ipcRenderer.invoke(IpcChannels.MAIN_ACTIVE_CONTEXT_CHANNEL, context),
+  getMainActiveContext: () => ipcRenderer.invoke(IpcChannels.GET_MAIN_ACTIVE_CONTEXT_CHANNEL),
+  onMainActiveContext: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, context: unknown) => {
+      if (context !== null && typeof context !== "object") return;
+      listener(context as DesktopMainActiveContext | null);
+    };
+    ipcRenderer.on(IpcChannels.MAIN_ACTIVE_CONTEXT_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.MAIN_ACTIVE_CONTEXT_CHANNEL, wrappedListener);
+    };
+  },
+  handoffToMain: (request) => ipcRenderer.invoke(IpcChannels.HANDOFF_TO_MAIN_CHANNEL, request),
+  setHandoffReady: (ready) => ipcRenderer.invoke(IpcChannels.HANDOFF_READY_CHANNEL, ready),
+  onHandoff: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, request: unknown) => {
+      if (typeof request !== "object" || request === null) return;
+      listener(request as DesktopWagentHandoffRequest);
+    };
+    ipcRenderer.on(IpcChannels.HANDOFF_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.HANDOFF_CHANNEL, wrappedListener);
+    };
+  },
+  ackHandoff: (ack) => ipcRenderer.invoke(IpcChannels.HANDOFF_ACK_CHANNEL, ack),
 } satisfies DesktopBridge);

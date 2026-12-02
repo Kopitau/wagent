@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 
 import {
+  registerTrustedWindowRemoteRequestHeaders,
   stripDesktopOriginHeaders,
   type MainWindowRequestHeaderPolicy,
 } from "./RemoteRequestHeaders.ts";
@@ -182,5 +183,63 @@ describe("RemoteRequestHeaders", () => {
         },
       }),
     );
+  });
+
+  it("shares a single session hook across main and wagent windows without detaching the survivor", () => {
+    let activeListener:
+      | ((
+          details: Electron.OnBeforeSendHeadersListenerDetails,
+          callback: (beforeSendResponse: Electron.BeforeSendResponse) => void,
+        ) => void)
+      | null = null;
+    const fakeSession = {
+      webRequest: {
+        onBeforeSendHeaders(filterOrListener: unknown, maybeListener?: unknown) {
+          const listener =
+            typeof filterOrListener === "function" ? filterOrListener : maybeListener;
+          activeListener =
+            typeof listener === "function" ? (listener as typeof activeListener) : null;
+        },
+      },
+    } as unknown as Electron.Session;
+
+    const detachMain = registerTrustedWindowRemoteRequestHeaders(fakeSession, {
+      ...packagedPolicy,
+      mainWebContentsId: 10,
+    });
+    const detachWagent = registerTrustedWindowRemoteRequestHeaders(fakeSession, {
+      ...packagedPolicy,
+      mainWebContentsId: 20,
+    });
+
+    const invokeFor = (webContentsId: number) => {
+      let captured: Electron.BeforeSendResponse | undefined;
+      activeListener!(
+        {
+          url: "https://remote.example.com/api/test",
+          webContentsId,
+          frame: null,
+          requestHeaders: {
+            Origin: "t3code://app",
+            Authorization: "Bearer token",
+          },
+        } as unknown as Electron.OnBeforeSendHeadersListenerDetails,
+        (res) => {
+          captured = res;
+        },
+      );
+      return captured;
+    };
+
+    assert.deepEqual(invokeFor(10), { requestHeaders: { Authorization: "Bearer token" } });
+    assert.deepEqual(invokeFor(20), { requestHeaders: { Authorization: "Bearer token" } });
+
+    detachWagent();
+    assert.isNotNull(activeListener);
+    assert.deepEqual(invokeFor(10), { requestHeaders: { Authorization: "Bearer token" } });
+    assert.deepEqual(invokeFor(20), {});
+
+    detachMain();
+    assert.isNull(activeListener);
   });
 });

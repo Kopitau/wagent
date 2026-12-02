@@ -555,6 +555,45 @@ import {
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
+import {
+  StudyAddItemInput,
+  StudyDeleteNodeInput,
+  StudyDeleteNodeResult,
+  StudyItem,
+  StudyModule,
+  StudyPlan,
+  StudyReorderItemsInput,
+  StudyReorderItemsResult,
+  StudySubject,
+  StudyTreeResult,
+  StudyUpdateItemInput,
+  StudyUpsertModuleInput,
+  StudyUpsertPlanInput,
+  StudyUpsertSubjectInput,
+} from "./study.ts";
+import {
+  IntelApplyPatchInput,
+  IntelApplyPatchResult,
+  IntelBootstrapInput,
+  IntelBootstrapResult,
+  IntelDeletePortalInput,
+  IntelDeletePortalResult,
+  IntelDirectorSendInput,
+  IntelDirectorSendResult,
+  IntelIgnoreProposalInput,
+  IntelIgnoreProposalResult,
+  IntelItem,
+  IntelOpenInDeepReadInput,
+  IntelOpenInDeepReadResult,
+  IntelPortal,
+  IntelRefreshInput,
+  IntelRefreshResult,
+  IntelRollbackProfileInput,
+  IntelRollbackProfileResult,
+  IntelTogglePortalInput,
+  IntelUpdateItemStateInput,
+  IntelUpsertPortalInput,
+} from "./intel.ts";
 
 export const WS_METHODS = {
   projectsListEntries: "projects.listEntries",
@@ -828,6 +867,27 @@ export const WS_METHODS = {
   libraryDeleteFeed: "library.deleteFeed",
   libraryRunFeedNow: "library.runFeedNow",
   libraryRunWorkHarvest: "library.runWorkHarvest",
+
+  studyListTree: "study.listTree",
+  studyUpsertSubject: "study.upsertSubject",
+  studyUpsertPlan: "study.upsertPlan",
+  studyUpsertModule: "study.upsertModule",
+  studyDeleteNode: "study.deleteNode",
+  studyAddItem: "study.addItem",
+  studyUpdateItem: "study.updateItem",
+  studyReorderItems: "study.reorderItems",
+
+  intelGetBootstrap: "intel.getBootstrap",
+  intelRefresh: "intel.refresh",
+  intelUpsertPortal: "intel.upsertPortal",
+  intelTogglePortal: "intel.togglePortal",
+  intelDeletePortal: "intel.deletePortal",
+  intelDirectorSend: "intel.directorSend",
+  intelApplyPatch: "intel.applyPatch",
+  intelIgnoreProposal: "intel.ignoreProposal",
+  intelRollbackProfile: "intel.rollbackProfile",
+  intelUpdateItemState: "intel.updateItemState",
+  intelOpenInDeepRead: "intel.openInDeepRead",
 
   wagentStatus: "wagent.status",
   wagentSend: "wagent.send",
@@ -1980,6 +2040,119 @@ const WsLibraryRunWorkHarvestRpc = Rpc.make(WS_METHODS.libraryRunWorkHarvest, {
   error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
 });
 
+const WsStudyListTreeRpc = Rpc.make(WS_METHODS.studyListTree, {
+  success: StudyTreeResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsStudyUpsertSubjectRpc = Rpc.make(WS_METHODS.studyUpsertSubject, {
+  payload: StudyUpsertSubjectInput,
+  success: StudySubject,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsStudyUpsertPlanRpc = Rpc.make(WS_METHODS.studyUpsertPlan, {
+  payload: StudyUpsertPlanInput,
+  success: StudyPlan,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsStudyUpsertModuleRpc = Rpc.make(WS_METHODS.studyUpsertModule, {
+  payload: StudyUpsertModuleInput,
+  success: StudyModule,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsStudyDeleteNodeRpc = Rpc.make(WS_METHODS.studyDeleteNode, {
+  payload: StudyDeleteNodeInput,
+  success: StudyDeleteNodeResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsStudyAddItemRpc = Rpc.make(WS_METHODS.studyAddItem, {
+  payload: StudyAddItemInput,
+  success: StudyItem,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsStudyUpdateItemRpc = Rpc.make(WS_METHODS.studyUpdateItem, {
+  payload: StudyUpdateItemInput,
+  success: StudyItem,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsStudyReorderItemsRpc = Rpc.make(WS_METHODS.studyReorderItems, {
+  payload: StudyReorderItemsInput,
+  success: StudyReorderItemsResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelGetBootstrapRpc = Rpc.make(WS_METHODS.intelGetBootstrap, {
+  payload: IntelBootstrapInput,
+  success: IntelBootstrapResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelRefreshRpc = Rpc.make(WS_METHODS.intelRefresh, {
+  payload: IntelRefreshInput,
+  success: IntelRefreshResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelUpsertPortalRpc = Rpc.make(WS_METHODS.intelUpsertPortal, {
+  payload: IntelUpsertPortalInput,
+  success: IntelPortal,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelTogglePortalRpc = Rpc.make(WS_METHODS.intelTogglePortal, {
+  payload: IntelTogglePortalInput,
+  success: IntelPortal,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelDeletePortalRpc = Rpc.make(WS_METHODS.intelDeletePortal, {
+  payload: IntelDeletePortalInput,
+  success: IntelDeletePortalResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelDirectorSendRpc = Rpc.make(WS_METHODS.intelDirectorSend, {
+  payload: IntelDirectorSendInput,
+  success: IntelDirectorSendResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelApplyPatchRpc = Rpc.make(WS_METHODS.intelApplyPatch, {
+  payload: IntelApplyPatchInput,
+  success: IntelApplyPatchResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelIgnoreProposalRpc = Rpc.make(WS_METHODS.intelIgnoreProposal, {
+  payload: IntelIgnoreProposalInput,
+  success: IntelIgnoreProposalResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelRollbackProfileRpc = Rpc.make(WS_METHODS.intelRollbackProfile, {
+  payload: IntelRollbackProfileInput,
+  success: IntelRollbackProfileResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelUpdateItemStateRpc = Rpc.make(WS_METHODS.intelUpdateItemState, {
+  payload: IntelUpdateItemStateInput,
+  success: IntelItem,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelOpenInDeepReadRpc = Rpc.make(WS_METHODS.intelOpenInDeepRead, {
+  payload: IntelOpenInDeepReadInput,
+  success: IntelOpenInDeepReadResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
 const WsWagentStatusRpc = Rpc.make(WS_METHODS.wagentStatus, {
   success: WagentStatusResult,
   error: Schema.Union([WagentRpcError, EnvironmentAuthorizationError]),
@@ -3000,6 +3173,25 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryDeleteFeedRpc,
   WsLibraryRunFeedNowRpc,
   WsLibraryRunWorkHarvestRpc,
+  WsStudyListTreeRpc,
+  WsStudyUpsertSubjectRpc,
+  WsStudyUpsertPlanRpc,
+  WsStudyUpsertModuleRpc,
+  WsStudyDeleteNodeRpc,
+  WsStudyAddItemRpc,
+  WsStudyUpdateItemRpc,
+  WsStudyReorderItemsRpc,
+  WsIntelGetBootstrapRpc,
+  WsIntelRefreshRpc,
+  WsIntelUpsertPortalRpc,
+  WsIntelTogglePortalRpc,
+  WsIntelDeletePortalRpc,
+  WsIntelDirectorSendRpc,
+  WsIntelApplyPatchRpc,
+  WsIntelIgnoreProposalRpc,
+  WsIntelRollbackProfileRpc,
+  WsIntelUpdateItemStateRpc,
+  WsIntelOpenInDeepReadRpc,
   WsWagentStatusRpc,
   WsWagentSendRpc,
   WsWagentAbortRpc,

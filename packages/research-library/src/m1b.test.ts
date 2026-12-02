@@ -294,10 +294,38 @@ describe("M1b blobs, PDF extraction, SSRF web fetch, and MCP read", () => {
     expect(isGloballyRoutableAddress("93.184.216.34")).toBe(true);
     expect(isGloballyRoutableAddress("2606:2800:220:1:248:1893:25c8:1946")).toBe(true);
 
-    // Direct loopback IP rejected
+    // Direct loopback and RFC 2544 literal IPs rejected
     await expect(fetchWebArticle("http://127.0.0.1/secret")).rejects.toThrow(
       LibrarySsrfRejectedError,
     );
+    await expect(fetchWebArticle("http://198.18.0.1/secret")).rejects.toThrow(
+      LibrarySsrfRejectedError,
+    );
+
+    // Local/internal hostname resolving to TUN Fake-IP rejected
+    await expect(
+      fetchWebArticle("https://router.local/admin", {
+        dnsResolver: async () => [{ address: "198.18.0.12", family: 4 }],
+      }),
+    ).rejects.toThrow(LibrarySsrfRejectedError);
+
+    // Public FQDN resolving to TUN Fake-IP (e.g. Clash/Mihomo TUN mode) allowed
+    const proxiedArticle = await fetchWebArticle("https://huggingface.co/blog/test", {
+      dnsResolver: async () => [{ address: "198.18.0.87", family: 4 }],
+      requestHop: async ({ pinnedAddress }) => {
+        expect(pinnedAddress.address).toBe("198.18.0.87");
+        return {
+          statusCode: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+          body: Buffer.from(
+            "<html><head><title>HF Post</title></head><body><main><p>Via Clash TUN.</p></main></body></html>",
+            "utf8",
+          ),
+        };
+      },
+    });
+    expect(proxiedArticle.title).toBe("HF Post");
+    expect(proxiedArticle.body).toContain("Via Clash TUN.");
 
     // Hostname resolving to private IP rejected
     await expect(

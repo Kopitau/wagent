@@ -14,6 +14,7 @@ import {
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const PDF_HEADER_SEARCH_BYTES = 1024;
 const PDF_MAGIC = Buffer.from("%PDF-", "ascii");
+const ZIP_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
 export interface StagedPdfBlob {
   readonly tmpPath: string;
@@ -36,6 +37,14 @@ export function resolveBlobPath(blobsDir: string, sha256: string): string | null
   if (!isValidBlobSha256(sha256)) return null;
   const resolvedDir = NodePath.resolve(blobsDir);
   const candidate = NodePath.resolve(resolvedDir, `${sha256}.pdf`);
+  if (NodePath.dirname(candidate) !== resolvedDir) return null;
+  return candidate;
+}
+
+export function resolveEpubBlobPath(blobsDir: string, sha256: string): string | null {
+  if (!isValidBlobSha256(sha256)) return null;
+  const resolvedDir = NodePath.resolve(blobsDir);
+  const candidate = NodePath.resolve(resolvedDir, `${sha256}.epub`);
   if (NodePath.dirname(candidate) !== resolvedDir) return null;
   return candidate;
 }
@@ -180,6 +189,149 @@ export async function cleanupStagedBlob(tmpPath: string): Promise<void> {
   await removeForceBestEffort(tmpPath);
 }
 
+export async function stageEpubBlobFromStream(input: {
+  readonly blobsDir: string;
+  readonly chunks: AsyncIterable<Uint8Array>;
+  readonly maxBytes?: number | undefined;
+  readonly isWindows?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<StagedPdfBlob> {
+  const maxBytes = input.maxBytes ?? LIBRARY_MAX_PDF_UPLOAD_BYTES;
+  const isWindows = input.isWindows ?? false;
+  await ensureBlobsDir(input.blobsDir, isWindows);
+
+  const tmpPath = NodePath.join(input.blobsDir, `.tmp-${NodeCrypto.randomUUID()}`);
+  const handle = await NodeFSP.open(tmpPath, "wx", 0o600);
+  const hash = NodeCrypto.createHash("sha256");
+  const headerProbe: Buffer[] = [];
+  let headerProbeBytes = 0;
+  let receivedBytes = 0;
+  let kept = false;
+
+  try {
+    for await (const rawChunk of input.chunks) {
+      if (input.signal?.aborted) {
+        throw new LibraryValidationError("file", "EPUB upload was cancelled.");
+      }
+      if (rawChunk.byteLength === 0) continue;
+      const chunk = Buffer.isBuffer(rawChunk)
+        ? rawChunk
+        : Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
+      receivedBytes += chunk.byteLength;
+      if (receivedBytes > maxBytes) {
+        throw new LibraryUploadTooLargeError(maxBytes, receivedBytes);
+      }
+      if (headerProbeBytes < 8) {
+        const take = Math.min(chunk.byteLength, 8 - headerProbeBytes);
+        headerProbe.push(chunk.subarray(0, take));
+        headerProbeBytes += take;
+      }
+      hash.update(chunk);
+      await handle.write(chunk);
+    }
+
+    if (input.signal?.aborted) {
+      throw new LibraryValidationError("file", "EPUB upload was cancelled.");
+    }
+    if (receivedBytes === 0) {
+      throw new LibraryValidationError("file", "Uploaded EPUB file is empty.");
+    }
+    const headerBuffer = Buffer.concat(headerProbe);
+    if (headerBuffer.byteLength < 4 || !headerBuffer.subarray(0, 4).equals(ZIP_MAGIC)) {
+      throw new LibraryValidationError("file", "Uploaded file is not a valid EPUB archive.");
+    }
+
+    await handle.sync().catch(() => undefined);
+    await handle.close();
+    await chmodPosixBestEffort(tmpPath, 0o600, isWindows);
+    kept = true;
+    return {
+      tmpPath,
+      sha256: hash.digest("hex"),
+      bytes: receivedBytes,
+    };
+  } finally {
+    if (!kept) {
+      await handle.close().catch(() => undefined);
+      await removeForceBestEffort(tmpPath);
+    }
+  }
+}
+
+export async function publishStagedEpubBlob(input: {
+  readonly blobsDir: string;
+  readonly staged: StagedPdfBlob;
+  readonly isWindows?: boolean | undefined;
+}): Promise<PublishedPdfBlob> {
+  const isWindows = input.isWindows ?? false;
+  const finalPath = resolveEpubBlobPath(input.blobsDir, input.staged.sha256);
+  if (!finalPath) {
+    await removeForceBestEffort(input.staged.tmpPath);
+    throw new LibraryValidationError("blobSha256", "Invalid staged blob hash.");
+  }
+
+  try {
+    let published = false;
+    try {
+      await NodeFSP.link(input.staged.tmpPath, finalPath);
+      published = true;
+    } catch (linkError) {
+      if (linkError instanceof Error && "code" in linkError && linkError.code === "EEXIST") {
+        published = false;
+      } else {
+        try {
+          await NodeFSP.copyFile(input.staged.tmpPath, finalPath, NodeFSP.constants.COPYFILE_EXCL);
+          published = true;
+        } catch (copyError) {
+          if (copyError instanceof Error && "code" in copyError && copyError.code === "EEXIST") {
+            published = false;
+          } else {
+            throw copyError;
+          }
+        }
+      }
+    }
+
+    if (published) {
+      await chmodPosixBestEffort(finalPath, 0o600, isWindows);
+      return {
+        sha256: input.staged.sha256,
+        bytes: input.staged.bytes,
+        path: finalPath,
+        reused: false,
+      };
+    }
+
+    const existingStat = await NodeFSP.stat(finalPath);
+    let intact =
+      existingStat.isFile() && existingStat.size === input.staged.bytes && existingStat.size > 0;
+    if (intact) {
+      const existingHash = await hashFileSha256(finalPath);
+      intact =
+        existingHash.sha256 === input.staged.sha256 && existingHash.bytes === input.staged.bytes;
+    }
+    if (!intact) {
+      await NodeFSP.rename(input.staged.tmpPath, finalPath);
+      await chmodPosixBestEffort(finalPath, 0o600, isWindows);
+      return {
+        sha256: input.staged.sha256,
+        bytes: input.staged.bytes,
+        path: finalPath,
+        reused: false,
+      };
+    }
+
+    return {
+      sha256: input.staged.sha256,
+      bytes: input.staged.bytes,
+      path: finalPath,
+      reused: true,
+    };
+  } finally {
+    await removeForceBestEffort(input.staged.tmpPath);
+  }
+}
+
 /**
  * Publishes a staged `.tmp-*` file into immutable content-addressed `blobs/<sha256>.pdf`
  * exclusively without replacing an intact existing blob. Always removes `staged.tmpPath`.
@@ -262,14 +414,19 @@ export async function publishStagedPdfBlob(input: {
 
 export function blobExistsOnDisk(blobsDir: string, sha256: string | null): boolean {
   if (sha256 === null) return false;
-  const resolved = resolveBlobPath(blobsDir, sha256);
-  if (!resolved) return false;
-  try {
-    const stat = NodeFS.statSync(resolved);
-    return stat.isFile() && stat.size > 0;
-  } catch {
-    return false;
+  for (const candidate of [
+    resolveBlobPath(blobsDir, sha256),
+    resolveEpubBlobPath(blobsDir, sha256),
+  ]) {
+    if (!candidate) continue;
+    try {
+      const stat = NodeFS.statSync(candidate);
+      if (stat.isFile() && stat.size > 0) return true;
+    } catch {
+      // Check next candidate extension.
+    }
   }
+  return false;
 }
 
 /**
@@ -331,8 +488,9 @@ export async function recoverAndSweepBlobs(input: {
       continue;
     }
 
-    if (!name.endsWith(".pdf")) continue;
-    const sha256 = name.slice(0, -4);
+    const blobExt = name.endsWith(".pdf") ? ".pdf" : name.endsWith(".epub") ? ".epub" : null;
+    if (!blobExt) continue;
+    const sha256 = name.slice(0, -blobExt.length);
     if (!isValidBlobSha256(sha256)) continue;
 
     const stat = await NodeFSP.stat(filePath).catch(() => null);

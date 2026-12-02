@@ -262,6 +262,22 @@ export interface ExecuteReadingActionResult {
   readonly payload: unknown;
 }
 
+export interface ExecuteStructuredPromptInput<
+  S extends Schema.Top & { readonly DecodingServices: never },
+> {
+  readonly prompt: string;
+  readonly schema: S;
+  readonly instanceId?: string | undefined;
+  readonly model?: string | undefined;
+  readonly strictModel?: boolean | undefined;
+}
+
+export interface ExecuteStructuredPromptResult<A> {
+  readonly route: LibraryReadingModelRoute;
+  readonly modelId: string;
+  readonly payload: A;
+}
+
 export class ReadingAiRunner extends Context.Service<
   ReadingAiRunner,
   {
@@ -269,6 +285,9 @@ export class ReadingAiRunner extends Context.Service<
     readonly executeAction: (
       input: ExecuteReadingActionInput,
     ) => Effect.Effect<ExecuteReadingActionResult, LibraryAiError>;
+    readonly executeStructuredPrompt: <S extends Schema.Top & { readonly DecodingServices: never }>(
+      input: ExecuteStructuredPromptInput<S>,
+    ) => Effect.Effect<ExecuteStructuredPromptResult<S["Type"]>, LibraryAiError>;
   }
 >()("t3/library/ReadingAiRunner") {}
 
@@ -798,9 +817,9 @@ const make = Effect.fn("ReadingAiRunner.make")(function* () {
     );
   });
 
-  const executeAction: ReadingAiRunner["Service"]["executeAction"] = Effect.fn(
-    "ReadingAiRunner.executeAction",
-  )(function* (input) {
+  const executeStructuredPrompt = Effect.fn("ReadingAiRunner.executeStructuredPrompt")(function* <
+    S extends Schema.Top & { readonly DecodingServices: never },
+  >(input: ExecuteStructuredPromptInput<S>) {
     const requestedInstanceId = input.instanceId?.trim() || undefined;
     const requestedModel = input.model?.trim() || undefined;
 
@@ -848,9 +867,6 @@ const make = Effect.fn("ReadingAiRunner.make")(function* () {
       });
     }
 
-    const { prompt, schema } = buildFixedServerPromptAndSchema(input);
-    const maxPage = Math.max(1, input.entry.pageCount, input.pages.length);
-
     if (chosen.route === "direct_api") {
       if (Option.isNone(textGeneratorsOpt)) {
         return yield* new LibraryAiError({
@@ -867,8 +883,8 @@ const make = Effect.fn("ReadingAiRunner.make")(function* () {
       const decoded = yield* apiRunner({
         operation: "generateCommitMessage",
         cwd: "",
-        prompt,
-        outputSchema: schema,
+        prompt: input.prompt,
+        outputSchema: input.schema,
         modelSelection: {
           instanceId,
           model: chosen.model,
@@ -882,9 +898,9 @@ const make = Effect.fn("ReadingAiRunner.make")(function* () {
         ),
       );
       return {
-        route: "direct_api",
+        route: "direct_api" as const,
         modelId: `${chosen.instanceId}/${chosen.model}`,
-        payload: clampCitationPages(input.action, decoded, maxPage),
+        payload: decoded,
       };
     }
 
@@ -919,19 +935,39 @@ const make = Effect.fn("ReadingAiRunner.make")(function* () {
       instanceId,
       driver: cliDriver,
       model: chosen.model,
-      prompt,
-      schema,
+      prompt: input.prompt,
+      schema: input.schema,
     });
     return {
-      route: "cli_subscription",
+      route: "cli_subscription" as const,
       modelId: `${chosen.instanceId}/${chosen.model}`,
-      payload: clampCitationPages(input.action, decoded, maxPage),
+      payload: decoded,
+    };
+  });
+
+  const executeAction: ReadingAiRunner["Service"]["executeAction"] = Effect.fn(
+    "ReadingAiRunner.executeAction",
+  )(function* (input) {
+    const { prompt, schema } = buildFixedServerPromptAndSchema(input);
+    const maxPage = Math.max(1, input.entry.pageCount, input.pages.length);
+    const executed = yield* executeStructuredPrompt({
+      prompt,
+      schema,
+      instanceId: input.instanceId,
+      model: input.model,
+      strictModel: input.strictModel,
+    });
+    return {
+      route: executed.route,
+      modelId: executed.modelId,
+      payload: clampCitationPages(input.action, executed.payload, maxPage),
     };
   });
 
   return ReadingAiRunner.of({
     listModels,
     executeAction,
+    executeStructuredPrompt,
   });
 });
 

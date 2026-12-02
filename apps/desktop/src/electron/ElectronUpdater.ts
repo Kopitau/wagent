@@ -4,7 +4,10 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import * as Electron from "electron";
 import { AppImageUpdater, autoUpdater } from "electron-updater";
+
+import { PortableZipUpdater, type PortableZipUpdaterMode } from "../updates/PortableZipUpdater.ts";
 
 type AutoUpdater = typeof autoUpdater;
 type SpawnLog = (cmd: string, args?: Array<string>, ...rest: Array<unknown>) => Promise<boolean>;
@@ -100,108 +103,227 @@ export class ElectronUpdater extends Context.Service<
   }
 >()("@t3tools/desktop/electron/ElectronUpdater") {}
 
-/** @public */
-export const make = ElectronUpdater.of({
-  setFeedURL: Effect.fn("ElectronUpdater.setFeedURL")(function (options) {
-    return Effect.suspend(() => {
-      autoUpdater.setFeedURL(options);
-      return Effect.void;
-    });
-  }),
-  setAutoDownload: Effect.fn("ElectronUpdater.setAutoDownload")(function (value) {
-    return Effect.suspend(() => {
-      autoUpdater.autoDownload = value;
-      return Effect.void;
-    });
-  }),
-  setAutoInstallOnAppQuit: Effect.fn("ElectronUpdater.setAutoInstallOnAppQuit")(function (value) {
-    return Effect.suspend(() => {
-      autoUpdater.autoInstallOnAppQuit = value;
-      return Effect.void;
-    });
-  }),
-  setChannel: Effect.fn("ElectronUpdater.setChannel")(function (channel) {
-    return Effect.suspend(() => {
-      autoUpdater.channel = channel;
-      return Effect.void;
-    });
-  }),
-  setAllowPrerelease: Effect.fn("ElectronUpdater.setAllowPrerelease")(function (value) {
-    return Effect.suspend(() => {
-      autoUpdater.allowPrerelease = value;
-      return Effect.void;
-    });
-  }),
-  allowDowngrade: Effect.sync(() => autoUpdater.allowDowngrade),
-  setAllowDowngrade: Effect.fn("ElectronUpdater.setAllowDowngrade")(function (value) {
-    return Effect.suspend(() => {
-      autoUpdater.allowDowngrade = value;
-      return Effect.void;
-    });
-  }),
-  setFullChangelog: Effect.fn("ElectronUpdater.setFullChangelog")(function (value) {
-    return Effect.suspend(() => {
-      autoUpdater.fullChangelog = value;
-      return Effect.void;
-    });
-  }),
-  setDisableDifferentialDownload: Effect.fn("ElectronUpdater.setDisableDifferentialDownload")(
-    function (value) {
+interface RegisteredListener {
+  readonly eventName: string;
+  readonly listener: (...args: Array<unknown>) => void;
+}
+
+const makeLiveElectronUpdater = (): ElectronUpdater["Service"] => {
+  let portableOverrideDisabled = false;
+  let portableEntry:
+    | { readonly mode: PortableZipUpdaterMode; readonly updater: PortableZipUpdater }
+    | null
+    | undefined;
+  const listeners = new Set<RegisteredListener>();
+
+  const getPortableUpdater = (): PortableZipUpdater | null => {
+    if (portableOverrideDisabled) return null;
+    if (portableEntry === undefined) {
+      const electronApp = (Electron as { readonly app?: Electron.App }).app;
+      if (!electronApp || typeof electronApp.getVersion !== "function" || !electronApp.isPackaged) {
+        portableEntry = null;
+      } else {
+        portableEntry = PortableZipUpdater.tryCreateForCurrentApp({
+          isPackaged: electronApp.isPackaged,
+          appVersion: electronApp.getVersion(),
+          runningUnderArm64Translation: Boolean(electronApp.runningUnderARM64Translation),
+          exitApp: (code) => electronApp.exit(code),
+        });
+        if (portableEntry) {
+          portableEntry.updater.channel = autoUpdater.channel;
+          portableEntry.updater.allowPrerelease = autoUpdater.allowPrerelease;
+          portableEntry.updater.allowDowngrade = autoUpdater.allowDowngrade;
+          portableEntry.updater.autoDownload = autoUpdater.autoDownload;
+          portableEntry.updater.autoInstallOnAppQuit = autoUpdater.autoInstallOnAppQuit;
+          portableEntry.updater.fullChangelog = autoUpdater.fullChangelog;
+          portableEntry.updater.disableDifferentialDownload =
+            autoUpdater.disableDifferentialDownload;
+          for (const entry of listeners) {
+            portableEntry.updater.on(entry.eventName, entry.listener);
+          }
+        }
+      }
+    }
+    return portableEntry?.updater ?? null;
+  };
+
+  return ElectronUpdater.of({
+    setFeedURL: Effect.fn("ElectronUpdater.setFeedURL")(function (options) {
       return Effect.suspend(() => {
-        autoUpdater.disableDifferentialDownload = value;
+        autoUpdater.setFeedURL(options);
+        if (typeof options === "object" && options !== null && "provider" in options) {
+          const maybeGitHub = options as {
+            readonly provider?: unknown;
+            readonly owner?: unknown;
+            readonly repo?: unknown;
+          };
+          if (
+            maybeGitHub.provider === "github" &&
+            typeof maybeGitHub.owner === "string" &&
+            typeof maybeGitHub.repo === "string"
+          ) {
+            portableOverrideDisabled = false;
+            getPortableUpdater()?.setGitHubFeed({
+              owner: maybeGitHub.owner,
+              repo: maybeGitHub.repo,
+            });
+          } else {
+            portableOverrideDisabled = true;
+          }
+        }
         return Effect.void;
       });
-    },
-  ),
-  checkForUpdates: Effect.suspend(() => {
-    const channel = autoUpdater.channel;
-    return Effect.tryPromise({
-      try: () => autoUpdater.checkForUpdates(),
-      catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ channel, cause }),
-    }).pipe(Effect.asVoid);
-  }),
-  downloadUpdate: Effect.suspend(() => {
-    const channel = autoUpdater.channel;
-    return Effect.tryPromise({
-      try: () => autoUpdater.downloadUpdate(),
-      catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
-    }).pipe(Effect.asVoid);
-  }),
-  quitAndInstall: Effect.fn("ElectronUpdater.quitAndInstall")(function ({
-    isSilent,
-    isForceRunAfter,
-  }) {
-    return Effect.suspend(() => {
-      const channel = autoUpdater.channel;
-      if (autoUpdater instanceof AppImageUpdater) relaunchWithoutInheritedDescriptors(autoUpdater);
-      return Effect.try({
-        try: () => autoUpdater.quitAndInstall(isSilent, isForceRunAfter),
-        catch: (cause) =>
-          new ElectronUpdaterQuitAndInstallError({
-            channel,
-            isSilent,
-            isForceRunAfter,
-            cause,
-          }),
+    }),
+    setAutoDownload: Effect.fn("ElectronUpdater.setAutoDownload")(function (value) {
+      return Effect.suspend(() => {
+        autoUpdater.autoDownload = value;
+        const portable = getPortableUpdater();
+        if (portable) portable.autoDownload = value;
+        return Effect.void;
       });
-    });
-  }),
-  on: Effect.fn("ElectronUpdater.on")(function (eventName, listener) {
-    const eventTarget = autoUpdater as unknown as {
-      on: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
-      removeListener: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
-    };
-    const untypedListener = listener as unknown as (...args: Array<unknown>) => void;
-    return Effect.acquireRelease(
-      Effect.sync(() => {
-        eventTarget.on(eventName, untypedListener);
-      }),
-      () =>
+    }),
+    setAutoInstallOnAppQuit: Effect.fn("ElectronUpdater.setAutoInstallOnAppQuit")(function (value) {
+      return Effect.suspend(() => {
+        autoUpdater.autoInstallOnAppQuit = value;
+        const portable = getPortableUpdater();
+        if (portable) portable.autoInstallOnAppQuit = value;
+        return Effect.void;
+      });
+    }),
+    setChannel: Effect.fn("ElectronUpdater.setChannel")(function (channel) {
+      return Effect.suspend(() => {
+        autoUpdater.channel = channel;
+        const portable = getPortableUpdater();
+        if (portable) portable.channel = channel;
+        return Effect.void;
+      });
+    }),
+    setAllowPrerelease: Effect.fn("ElectronUpdater.setAllowPrerelease")(function (value) {
+      return Effect.suspend(() => {
+        autoUpdater.allowPrerelease = value;
+        const portable = getPortableUpdater();
+        if (portable) portable.allowPrerelease = value;
+        return Effect.void;
+      });
+    }),
+    allowDowngrade: Effect.sync(
+      () => getPortableUpdater()?.allowDowngrade ?? autoUpdater.allowDowngrade,
+    ),
+    setAllowDowngrade: Effect.fn("ElectronUpdater.setAllowDowngrade")(function (value) {
+      return Effect.suspend(() => {
+        autoUpdater.allowDowngrade = value;
+        const portable = getPortableUpdater();
+        if (portable) portable.allowDowngrade = value;
+        return Effect.void;
+      });
+    }),
+    setFullChangelog: Effect.fn("ElectronUpdater.setFullChangelog")(function (value) {
+      return Effect.suspend(() => {
+        autoUpdater.fullChangelog = value;
+        const portable = getPortableUpdater();
+        if (portable) portable.fullChangelog = value;
+        return Effect.void;
+      });
+    }),
+    setDisableDifferentialDownload: Effect.fn("ElectronUpdater.setDisableDifferentialDownload")(
+      function (value) {
+        return Effect.suspend(() => {
+          autoUpdater.disableDifferentialDownload = value;
+          const portable = getPortableUpdater();
+          if (portable) portable.disableDifferentialDownload = value;
+          return Effect.void;
+        });
+      },
+    ),
+    checkForUpdates: Effect.suspend(() => {
+      const portable = getPortableUpdater();
+      if (portable) {
+        const channel = portable.channel;
+        return Effect.tryPromise({
+          try: () => portable.checkForUpdates(),
+          catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ channel, cause }),
+        }).pipe(Effect.asVoid);
+      }
+      const channel = autoUpdater.channel;
+      return Effect.tryPromise({
+        try: () => autoUpdater.checkForUpdates(),
+        catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ channel, cause }),
+      }).pipe(Effect.asVoid);
+    }),
+    downloadUpdate: Effect.suspend(() => {
+      const portable = getPortableUpdater();
+      if (portable) {
+        const channel = portable.channel;
+        return Effect.tryPromise({
+          try: () => portable.downloadUpdate(),
+          catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
+        }).pipe(Effect.asVoid);
+      }
+      const channel = autoUpdater.channel;
+      return Effect.tryPromise({
+        try: () => autoUpdater.downloadUpdate(),
+        catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
+      }).pipe(Effect.asVoid);
+    }),
+    quitAndInstall: Effect.fn("ElectronUpdater.quitAndInstall")(function ({
+      isSilent,
+      isForceRunAfter,
+    }) {
+      return Effect.suspend(() => {
+        const portable = getPortableUpdater();
+        if (portable) {
+          const channel = portable.channel;
+          return Effect.tryPromise({
+            try: () => portable.quitAndInstall({ isSilent, isForceRunAfter }),
+            catch: (cause) =>
+              new ElectronUpdaterQuitAndInstallError({
+                channel,
+                isSilent,
+                isForceRunAfter,
+                cause,
+              }),
+          });
+        }
+        const channel = autoUpdater.channel;
+        if (autoUpdater instanceof AppImageUpdater)
+          relaunchWithoutInheritedDescriptors(autoUpdater);
+        return Effect.try({
+          try: () => autoUpdater.quitAndInstall(isSilent, isForceRunAfter),
+          catch: (cause) =>
+            new ElectronUpdaterQuitAndInstallError({
+              channel,
+              isSilent,
+              isForceRunAfter,
+              cause,
+            }),
+        });
+      });
+    }),
+    on: Effect.fn("ElectronUpdater.on")(function (eventName, listener) {
+      const eventTarget = autoUpdater as unknown as {
+        on: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
+        removeListener: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
+      };
+      const untypedListener = listener as unknown as (...args: Array<unknown>) => void;
+      const registration: RegisteredListener = { eventName, listener: untypedListener };
+      return Effect.acquireRelease(
         Effect.sync(() => {
-          eventTarget.removeListener(eventName, untypedListener);
+          listeners.add(registration);
+          eventTarget.on(eventName, untypedListener);
+          portableEntry?.updater.on(eventName, untypedListener);
         }),
-    ).pipe(Effect.asVoid);
-  }),
-});
+        () =>
+          Effect.sync(() => {
+            listeners.delete(registration);
+            eventTarget.removeListener(eventName, untypedListener);
+            portableEntry?.updater.removeListener(eventName, untypedListener);
+          }),
+      ).pipe(Effect.asVoid);
+    }),
+  });
+};
+
+/** @public */
+export const make = makeLiveElectronUpdater();
 
 export const layer = Layer.succeed(ElectronUpdater, make);

@@ -17,6 +17,7 @@ import { applyLanguage, m, onLocaleChange } from "../i18n/messages.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
+import * as WagentWindow from "./WagentWindow.ts";
 
 export class DesktopApplicationMenuActionError extends Schema.TaggedError<DesktopApplicationMenuActionError>()(
   "DesktopApplicationMenuActionError",
@@ -187,6 +188,7 @@ export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const electronApp = yield* ElectronApp.ElectronApp;
   const clientSettings = yield* Effect.serviceOption(DesktopClientSettings.DesktopClientSettings);
+  const wagentWindow = yield* Effect.serviceOption(WagentWindow.WagentWindow);
   const context = yield* Effect.context<DesktopApplicationMenuRuntimeServices>();
   const runPromise = Effect.runPromiseWith(context);
   const runFork = Effect.runForkWith(context);
@@ -403,6 +405,18 @@ export const make = Effect.gen(function* () {
         role: "windowMenu",
         label: m(msg("Window", { $context: "menu bar title" })),
         submenu: [
+          ...(Option.isSome(wagentWindow)
+            ? [
+                {
+                  label: "Wagent",
+                  accelerator: "CmdOrCtrl+Shift+J",
+                  click: () => {
+                    runMenuEffect("open-wagent", wagentWindow.value.open().pipe(Effect.asVoid));
+                  },
+                },
+                { type: "separator" as const },
+              ]
+            : []),
           { role: "minimize", label: m(msg("Minimize", { $context: "Window menu item" })) },
           {
             role: "zoom",

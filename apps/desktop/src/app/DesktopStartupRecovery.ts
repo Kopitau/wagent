@@ -15,6 +15,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
+import { parseGitHubUpdateFeedConfig } from "../updates/PortableZipUpdater.ts";
 import type { BackendStartupFailure } from "../backend/DesktopBackendManager.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
@@ -202,6 +203,13 @@ export const listen: Effect.Effect<
     Effect.map((text) => text.trim() || null),
     Effect.orElseSucceed(() => null),
   );
+  const releasesUrl = yield* fileSystem.readFileString(environment.appUpdateYmlPath).pipe(
+    Effect.map((raw) => {
+      const feed = parseGitHubUpdateFeedConfig(raw);
+      return feed ? `https://github.com/${feed.owner}/${feed.repo}/releases` : RELEASES_URL;
+    }),
+    Effect.orElseSucceed(() => RELEASES_URL),
+  );
 
   const windowRef = yield* Ref.make(Option.none<Electron.BrowserWindow>());
   // The failure that opened the window; later restarts do not reload its details.
@@ -257,11 +265,11 @@ export const listen: Effect.Effect<
       }
       case "reinstall":
         if (current._tag === "Reinstall") {
-          yield* electronShell.openExternal(`${RELEASES_URL}/tag/v${current.version}`);
+          yield* electronShell.openExternal(`${releasesUrl}/tag/v${current.version}`);
         }
         return;
       case "releases":
-        yield* electronShell.openExternal(RELEASES_URL);
+        yield* electronShell.openExternal(releasesUrl);
         return;
       case "copy": {
         const failure = yield* Ref.get(failureRef);

@@ -2805,6 +2805,30 @@ export function resolveDesktopProductName(version: string): string {
     : (desktopPackageJson.productName ?? "T3 Code");
 }
 
+export function resolveDesktopPackageType(
+  platform: typeof BuildPlatform.Type,
+  target: string,
+  signed: boolean,
+): "portable-zip" | "unsigned-mac" | undefined {
+  if (platform === "win" && target === "zip") {
+    return "portable-zip";
+  }
+  if (platform === "mac" && !signed) {
+    return "unsigned-mac";
+  }
+  return undefined;
+}
+
+export function serializePortableAppUpdateYml(publishEntry: Record<string, unknown>): string {
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(publishEntry)) {
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      lines.push(`${key}: ${String(value)}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   platform: typeof BuildPlatform.Type,
   target: string,
@@ -2821,11 +2845,26 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   wslRuntimeBundled = false,
   arch?: typeof BuildArch.Type,
 ) {
+  const isWindowsPortableZip = platform === "win" && target === "zip";
+  const packageType = resolveDesktopPackageType(platform, target, signed);
+  const extraResources: Array<Record<string, unknown>> = [
+    ...DESKTOP_EXTRA_RESOURCES,
+    ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
+    ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
+    ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
+    ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
+    ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
+    ...(packageType
+      ? [{ from: "apps/desktop/portable-resources/package-type", to: "package-type" }]
+      : []),
+  ];
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
     appId: DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
-    artifactName: "T3-Code-${version}-${arch}.${ext}",
+    artifactName: isWindowsPortableZip
+      ? "T3-Code-${version}-win-${arch}-portable.${ext}"
+      : "T3-Code-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     files: [
       ...DESKTOP_FILE_EXCLUSIONS,
@@ -2842,14 +2881,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     ...(platform === "win"
       ? { asar: { smartUnpack: false }, asarUnpack: [WINDOWS_NATIVE_ASAR_UNPACK_GLOB] }
       : { asarUnpack: ["**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}"] }),
-    extraResources: [
-      ...DESKTOP_EXTRA_RESOURCES,
-      ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
-      ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
-      ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
-      ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
-      ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
-    ],
+    extraResources,
   };
   const updateChannel = resolveDesktopUpdateChannel(version);
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
@@ -2866,6 +2898,17 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         },
       ];
     }
+  }
+  // electron-builder only emits resources/app-update.yml for NSIS/AppX on Windows, so portable ZIP builds stage it explicitly.
+  if (
+    isWindowsPortableZip &&
+    Array.isArray(buildConfig.publish) &&
+    buildConfig.publish.length > 0
+  ) {
+    extraResources.push({
+      from: "apps/desktop/portable-resources/app-update.yml",
+      to: "app-update.yml",
+    });
   }
 
   if (platform === "mac") {
@@ -3005,10 +3048,12 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
 
   if (platform === "win") {
     buildConfig.npmRebuild = false;
-    buildConfig.nsis = {
-      differentialPackage: true,
-      include: "apps/desktop/resources/installer.nsh",
-    };
+    if (target !== "zip") {
+      buildConfig.nsis = {
+        differentialPackage: true,
+        include: "apps/desktop/resources/installer.nsh",
+      };
+    }
     const winConfig: Record<string, unknown> = {
       target: [target],
       icon: "icon.ico",
@@ -3960,6 +4005,46 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     options.platform === "win"
       ? path.join(stageAppDir, WINDOWS_SERVER_RESOURCE_SOURCE_DIR, WINDOWS_SERVER_ASAR_RESOURCE)
       : undefined;
+  const buildConfig = yield* createBuildConfig(
+    options.platform,
+    options.target,
+    appVersion,
+    options.signed,
+    options.mockUpdates,
+    options.mockUpdateServerPort,
+    macPasskeySigning && macEntitlementsPath
+      ? {
+          entitlementsPath: macEntitlementsPath,
+          provisioningProfilePath: macPasskeySigning.provisioningProfilePath,
+        }
+      : undefined,
+    bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
+    options.arch,
+  );
+  const packageType = resolveDesktopPackageType(options.platform, options.target, options.signed);
+  const stagePortableResourcesDir = path.join(stageAppDir, "apps/desktop/portable-resources");
+  if (packageType) {
+    yield* fs.makeDirectory(stagePortableResourcesDir, { recursive: true });
+    yield* fs.writeFileString(
+      path.join(stagePortableResourcesDir, "package-type"),
+      `${packageType}\n`,
+    );
+  }
+  if (
+    options.platform === "win" &&
+    options.target === "zip" &&
+    Array.isArray(buildConfig.publish) &&
+    buildConfig.publish.length > 0
+  ) {
+    const primaryPublish = buildConfig.publish[0];
+    if (typeof primaryPublish === "object" && primaryPublish !== null) {
+      yield* fs.makeDirectory(stagePortableResourcesDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(stagePortableResourcesDir, "app-update.yml"),
+        serializePortableAppUpdateYml(primaryPublish as Record<string, unknown>),
+      );
+    }
+  }
   const stagePackageJson: StagePackageJson = {
     name: "t3code",
     version: appVersion,
@@ -3975,22 +4060,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     homepage: "https://t3.codes",
     author: "T3 Tools",
     main: "apps/desktop/dist-electron/boot.cjs",
-    build: yield* createBuildConfig(
-      options.platform,
-      options.target,
-      appVersion,
-      options.signed,
-      options.mockUpdates,
-      options.mockUpdateServerPort,
-      macPasskeySigning && macEntitlementsPath
-        ? {
-            entitlementsPath: macEntitlementsPath,
-            provisioningProfilePath: macPasskeySigning.provisioningProfilePath,
-          }
-        : undefined,
-      bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
-      options.arch,
-    ),
+    build: buildConfig,
     dependencies: stageDependencies,
     devDependencies: {
       electron: electronVersion,

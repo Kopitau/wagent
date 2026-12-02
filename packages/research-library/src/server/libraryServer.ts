@@ -3,14 +3,22 @@ export {
   cleanupStagedBlob,
   isValidBlobSha256,
   isWindowsFileLockError,
+  publishStagedEpubBlob,
   publishStagedPdfBlob,
   recoverAndSweepBlobs,
   resolveBlobPath,
+  resolveEpubBlobPath,
+  stageEpubBlobFromStream,
   stagePdfBlobFromFile,
   stagePdfBlobFromStream,
   type PublishedPdfBlob,
   type StagedPdfBlob,
 } from "./blobs.ts";
+export {
+  buildMinimalEpubBuffer,
+  extractEpubFromBuffer,
+  extractEpubFromFile,
+} from "./epubExtract.ts";
 export {
   openLibraryDatabase,
   type LibraryDatabase,

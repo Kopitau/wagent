@@ -30,6 +30,8 @@ import {
   parseWslRuntimeArchiveMembers,
   readWorkspaceConfig,
   createBuildConfig,
+  resolveDesktopPackageType,
+  serializePortableAppUpdateYml,
   DESKTOP_FILE_EXCLUSIONS,
   InvalidMacPasskeyRpDomainError,
   InvalidMacPasskeyPublishableKeyError,
@@ -618,6 +620,62 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         }
       }
     }),
+  );
+
+  it.effect("configures Windows portable ZIP builds without NSIS and stages update metadata", () =>
+    Effect.gen(function* () {
+      const config = yield* createBuildConfig(
+        "win",
+        "zip",
+        "0.1.12",
+        false,
+        false,
+        undefined,
+        undefined,
+        false,
+        "x64",
+      );
+
+      assert.equal(config.artifactName, "T3-Code-${version}-win-${arch}-portable.${ext}");
+      assert.isUndefined(config.nsis);
+      assert.deepStrictEqual((config.win as { target: string[] }).target, ["zip"]);
+      const extraResources = config.extraResources as Array<{ from: string; to: string }>;
+      assert.isTrue(
+        extraResources.some(
+          (entry) =>
+            entry.from === "apps/desktop/portable-resources/package-type" &&
+            entry.to === "package-type",
+        ),
+      );
+      assert.isTrue(
+        extraResources.some(
+          (entry) =>
+            entry.from === "apps/desktop/portable-resources/app-update.yml" &&
+            entry.to === "app-update.yml",
+        ),
+      );
+
+      assert.equal(resolveDesktopPackageType("win", "zip", false), "portable-zip");
+      assert.equal(resolveDesktopPackageType("win", "nsis", false), undefined);
+      assert.equal(resolveDesktopPackageType("mac", "dmg", false), "unsigned-mac");
+      assert.equal(resolveDesktopPackageType("mac", "dmg", true), undefined);
+
+      const yml = serializePortableAppUpdateYml({
+        provider: "github",
+        owner: "Kopitau",
+        repo: "wagent",
+        releaseType: "release",
+      });
+      assert.include(yml, "provider: github\n");
+      assert.include(yml, "owner: Kopitau\n");
+      assert.include(yml, "repo: wagent\n");
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { GITHUB_REPOSITORY: "Kopitau/wagent" } }),
+        ),
+      ),
+    ),
   );
 
   // pnpm writes "set this to true or false" placeholders into allowBuilds when a

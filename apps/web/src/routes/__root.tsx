@@ -61,6 +61,8 @@ import { readProject } from "../state/entities";
 import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
 import { isChunkLoadError } from "../lib/chunkReloadGuard";
 import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
+import { MainWindowHandoffCoordinator } from "../wagentWindow/MainWindowHandoffCoordinator";
+import { isWagentWindowPathname } from "../wagentWindow/openWagentWindow";
 
 export const Route = createRootRoute({
   beforeLoad: async ({ location }) => {
@@ -178,8 +180,23 @@ function RootRouteBranch() {
   }
 
   const isWelcome = pathname === "/welcome";
+  const isWagentStandalone = isWagentWindowPathname(pathname);
   if (authGateState.status !== "authenticated" && authGateState.status !== "hosted-static") {
     return <Outlet />;
+  }
+
+  if (isWagentStandalone) {
+    return (
+      <>
+        {primaryEnvironmentAuthenticated || localEnvironmentDisabled ? (
+          <DesktopWebLinkCoordinator />
+        ) : null}
+        <ConfirmDialogHost />
+        <SshPasswordPromptDialog />
+        <Outlet />
+        <ThemeEditorHost />
+      </>
+    );
   }
 
   // Settings can reopen /welcome mid-session, so it mounts everything the app does except the
@@ -190,6 +207,7 @@ function RootRouteBranch() {
         <>
           <DesktopAppActivationCoordinator />
           <DesktopWebLinkCoordinator />
+          <MainWindowHandoffCoordinator />
         </>
       ) : null}
       {isElectron ? <RunningThreadKeepAlive /> : null}

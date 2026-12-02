@@ -18,7 +18,7 @@ import {
 } from "@t3tools/research-library/reader";
 import { useNavigate } from "@tanstack/react-router";
 import { msg, T, useGT, Var } from "gt-react";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 import { toastManager } from "~/components/ui/toast";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
@@ -34,6 +34,8 @@ import {
 } from "~/state/library";
 import { useAtomCommand } from "~/state/use-atom-command";
 
+import { DeepReadBookStage } from "./DeepReadBookStage";
+import { DeepReadFlowStage } from "./DeepReadFlowStage";
 import { DeepReadMarginRail } from "./DeepReadMarginRail";
 import { DeepReadPanels, type DeepReadPanelTab } from "./DeepReadPanels";
 import { DeepReadPdfStage } from "./DeepReadPdfStage";
@@ -52,6 +54,27 @@ import {
 export interface DeepReadWorkbenchProps {
   readonly environmentId: EnvironmentId;
   readonly entry: LibraryEntry;
+  readonly headerBanner?: ReactNode | undefined;
+  readonly onNavigateEntry?: ((targetEntryId: string) => void) | undefined;
+  readonly onRequestSendToT3?:
+    | ((payload: {
+        readonly question?: string | undefined;
+        readonly readingState?: ReturnType<typeof useLibraryReadingState>["data"] | undefined;
+        readonly selectedExcerpt?: string | undefined;
+      }) => void)
+    | undefined;
+}
+
+function parseSavedLocationOffset(locationJson: string | null | undefined): number | undefined {
+  if (!locationJson) return undefined;
+  try {
+    const parsed = JSON.parse(locationJson) as { offset?: unknown };
+    return typeof parsed.offset === "number" && Number.isFinite(parsed.offset)
+      ? parsed.offset
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function commandFailureText(cause: unknown, fallback: string): string {
@@ -61,7 +84,13 @@ function commandFailureText(cause: unknown, fallback: string): string {
   return fallback;
 }
 
-export function DeepReadWorkbench({ environmentId, entry }: DeepReadWorkbenchProps) {
+export function DeepReadWorkbench({
+  environmentId,
+  entry,
+  headerBanner,
+  onNavigateEntry,
+  onRequestSendToT3,
+}: DeepReadWorkbenchProps) {
   const gt = useGT();
   const navigate = useNavigate();
   const handleNewThread = useNewThreadHandler();
@@ -628,6 +657,15 @@ export function DeepReadWorkbench({ environmentId, entry }: DeepReadWorkbenchPro
   };
 
   const handleSendToT3Thread = async (question: string) => {
+    if (onRequestSendToT3) {
+      const activeBlock = allParagraphs.find((b) => b.key === activeKey);
+      onRequestSendToT3({
+        question,
+        readingState: readingState ?? undefined,
+        selectedExcerpt: activeBlock?.text,
+      });
+      return;
+    }
     const targetProject =
       envProjects.find((p) => p.id === selectedProjectId) ?? envProjects[0] ?? null;
     if (!targetProject || sendingToThread) return;
@@ -671,6 +709,10 @@ export function DeepReadWorkbench({ environmentId, entry }: DeepReadWorkbenchPro
   } as CSSProperties;
 
   const showRails = !effectivePrefs.railCollapsed && !effectivePrefs.focusMode;
+  const chapters = readingState?.chapters ?? [];
+  const isBookEntry = entry.kind === "epub" || chapters.length > 0;
+  const isPdfEntry = entry.kind === "pdf" && hasPdf && !isBookEntry;
+  const savedFlowOffset = parseSavedLocationOffset(readingState?.locationJson);
 
   return (
     <div
@@ -679,6 +721,7 @@ export function DeepReadWorkbench({ environmentId, entry }: DeepReadWorkbenchPro
       data-testid="deepread-workbench"
       style={workbenchVars}
     >
+      {headerBanner}
       <DeepReadStructureBar
         currentPage={currentPage}
         depthMode={effectivePrefs.depthMode}
@@ -780,45 +823,183 @@ export function DeepReadWorkbench({ environmentId, entry }: DeepReadWorkbenchPro
               />
             ) : null}
 
-            <DeepReadPdfStage
-              activeKey={activeKey}
-              currentPage={currentPage}
-              depthMode={effectivePrefs.depthMode}
-              entry={entry}
-              figures={structure.figures}
-              hasPdf={hasPdf}
-              highlightDensity={effectivePrefs.highlightDensity}
-              libraryCandidates={libraryCandidates}
-              loadPdfBytes={loadPdfBytes}
-              paragraphs={currentPageParagraphs}
-              persistedByAnchor={persistedByAnchor}
-              references={structure.references}
-              zoomPct={zoomPct}
-              onJumpToPage={handleJumpToPage}
-              onOpenLibraryEntry={(targetEntryId) => {
-                void navigate({
-                  to: "/library/$itemId",
-                  params: { itemId: targetEntryId },
-                  search: { env: environmentId },
-                });
-              }}
-              onPageHeightResolved={(heightPx) => setStageHeightPx(Math.max(720, heightPx))}
-              onPageParagraphsResolved={(pageNum, blocks) => {
-                setPdfParagraphsByPage((prev) => ({
-                  ...prev,
-                  [pageNum]: blocks,
-                }));
-              }}
-              onSelectParagraph={(block) => {
-                setActiveKey(block.key);
-                setExpandedKeys((prev) => {
-                  const next = new Set(prev);
-                  next.add(block.key);
-                  return next;
-                });
-              }}
-              onTotalPagesResolved={(count) => setTotalPagesOverride(count)}
-            />
+            {isPdfEntry ? (
+              <DeepReadPdfStage
+                activeKey={activeKey}
+                currentPage={currentPage}
+                depthMode={effectivePrefs.depthMode}
+                entry={entry}
+                figures={structure.figures}
+                hasPdf={hasPdf}
+                highlightDensity={effectivePrefs.highlightDensity}
+                libraryCandidates={libraryCandidates}
+                loadPdfBytes={loadPdfBytes}
+                paragraphs={currentPageParagraphs}
+                persistedByAnchor={persistedByAnchor}
+                references={structure.references}
+                zoomPct={zoomPct}
+                onJumpToPage={handleJumpToPage}
+                onOpenLibraryEntry={(targetEntryId) => {
+                  if (onNavigateEntry) {
+                    onNavigateEntry(targetEntryId);
+                    return;
+                  }
+                  void navigate({
+                    to: "/library/$itemId",
+                    params: { itemId: targetEntryId },
+                    search: { env: environmentId },
+                  });
+                }}
+                onPageHeightResolved={(heightPx) => setStageHeightPx(Math.max(720, heightPx))}
+                onPageParagraphsResolved={(pageNum, blocks) => {
+                  setPdfParagraphsByPage((prev) => ({
+                    ...prev,
+                    [pageNum]: blocks,
+                  }));
+                }}
+                onSelectParagraph={(block) => {
+                  setActiveKey(block.key);
+                  setExpandedKeys((prev) => {
+                    const next = new Set(prev);
+                    next.add(block.key);
+                    return next;
+                  });
+                }}
+                onTotalPagesResolved={(count) => setTotalPagesOverride(count)}
+              />
+            ) : isBookEntry ? (
+              <DeepReadBookStage
+                entry={entry}
+                chapters={chapters}
+                currentChapterIndex={currentPage}
+                paragraphs={currentPageParagraphs}
+                activeKey={activeKey}
+                persistedByAnchor={persistedByAnchor}
+                highlightDensity={effectivePrefs.highlightDensity}
+                zoomPct={zoomPct}
+                canWrite={canWrite}
+                onSelectChapter={(chapterIndex, cfi) => {
+                  handleJumpToPage(chapterIndex);
+                  if (canWrite) {
+                    void setPositionCommand({
+                      environmentId,
+                      input: {
+                        entryId: entry.id,
+                        physicalPage: chapterIndex,
+                        locationJson: JSON.stringify({ cfi, chapterIndex }),
+                      },
+                    });
+                  }
+                }}
+                onSelectParagraph={(block, cfi) => {
+                  setActiveKey(block.key);
+                  setExpandedKeys((prev) => {
+                    const next = new Set(prev);
+                    next.add(block.key);
+                    return next;
+                  });
+                  if (canWrite) {
+                    void setPositionCommand({
+                      environmentId,
+                      input: {
+                        entryId: entry.id,
+                        physicalPage: block.physicalPage,
+                        locationJson: JSON.stringify({
+                          cfi,
+                          chapterIndex: block.physicalPage,
+                        }),
+                      },
+                    });
+                  }
+                }}
+                onToggleHighlight={(block, next) => {
+                  void handleSaveParagraphPatch({
+                    block,
+                    highlighted: next,
+                  });
+                }}
+                onToggleMarked={(block, next) => {
+                  void handleSaveParagraphPatch({
+                    block,
+                    marked: next,
+                  });
+                }}
+                onAnalyzeParagraph={(block) => {
+                  void executeReadingAi({
+                    label: gt("Analyzing paragraph {label}...", { label: block.label }),
+                    action: "analyze_paragraph",
+                    physicalPage: block.physicalPage,
+                    anchor: block.anchor,
+                    quote: block.text,
+                  });
+                }}
+                onAskParagraph={(block) => {
+                  setAskTargetBlock(block);
+                  setPanelOpen(true);
+                  setActiveTab("ask");
+                }}
+                onStageHeightChange={(heightPx) => setStageHeightPx(Math.max(720, heightPx))}
+              />
+            ) : (
+              <DeepReadFlowStage
+                entry={entry}
+                paragraphs={currentPageParagraphs}
+                sections={structure.sections}
+                activeKey={activeKey}
+                persistedByAnchor={persistedByAnchor}
+                highlightDensity={effectivePrefs.highlightDensity}
+                depthMode={effectivePrefs.depthMode}
+                zoomPct={zoomPct}
+                canWrite={canWrite}
+                initialOffset={savedFlowOffset}
+                onSelectParagraph={(block) => {
+                  setActiveKey(block.key);
+                  setExpandedKeys((prev) => {
+                    const next = new Set(prev);
+                    next.add(block.key);
+                    return next;
+                  });
+                }}
+                onPersistOffset={(offset) => {
+                  if (!canWrite) return;
+                  void setPositionCommand({
+                    environmentId,
+                    input: {
+                      entryId: entry.id,
+                      physicalPage: currentPage,
+                      locationJson: JSON.stringify({ offset }),
+                    },
+                  });
+                }}
+                onToggleHighlight={(block, next) => {
+                  void handleSaveParagraphPatch({
+                    block,
+                    highlighted: next,
+                  });
+                }}
+                onToggleMarked={(block, next) => {
+                  void handleSaveParagraphPatch({
+                    block,
+                    marked: next,
+                  });
+                }}
+                onAnalyzeParagraph={(block) => {
+                  void executeReadingAi({
+                    label: gt("Analyzing paragraph {label}...", { label: block.label }),
+                    action: "analyze_paragraph",
+                    physicalPage: block.physicalPage,
+                    anchor: block.anchor,
+                    quote: block.text,
+                  });
+                }}
+                onAskParagraph={(block) => {
+                  setAskTargetBlock(block);
+                  setPanelOpen(true);
+                  setActiveTab("ask");
+                }}
+                onStageHeightChange={(heightPx) => setStageHeightPx(Math.max(720, heightPx))}
+              />
+            )}
 
             {showRails ? (
               <DeepReadMarginRail

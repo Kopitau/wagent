@@ -38,6 +38,8 @@ export * from "./pullRequest.ts";
 export * from "./pullRequestReviewGuide.ts";
 export * from "./issue.ts";
 export * from "./library.ts";
+export * from "./study.ts";
+export * from "./intel.ts";
 export * from "./wagent.ts";
 export * from "./orchestrationDispatch.ts";
 export * from "./orchestrationProject.ts";

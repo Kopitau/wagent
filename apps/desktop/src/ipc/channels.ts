@@ -154,3 +154,14 @@ export const COMPLETE_LEGACY_LOCAL_STORAGE_CHANNEL = "desktop:complete-legacy-lo
 export const RESTART_AUDIO_SERVICE_CHANNEL = "desktop:restart-audio-service";
 
 export const START_FILE_DRAG_CHANNEL = "desktop:start-file-drag";
+
+export const OPEN_WAGENT_WINDOW_CHANNEL = "desktop:open-wagent-window";
+export const WAGENT_WINDOW_NAVIGATE_CHANNEL = "desktop:wagent-window-navigate";
+export const WAGENT_STATUS_BROADCAST_CHANNEL = "desktop:wagent-status";
+export const GET_WAGENT_STATUS_CHANNEL = "desktop:get-wagent-status";
+export const MAIN_ACTIVE_CONTEXT_CHANNEL = "desktop:main-active-context";
+export const GET_MAIN_ACTIVE_CONTEXT_CHANNEL = "desktop:get-main-active-context";
+export const HANDOFF_TO_MAIN_CHANNEL = "desktop:handoff-to-main";
+export const HANDOFF_READY_CHANNEL = "desktop:handoff-ready";
+export const HANDOFF_CHANNEL = "desktop:handoff";
+export const HANDOFF_ACK_CHANNEL = "desktop:handoff-ack";

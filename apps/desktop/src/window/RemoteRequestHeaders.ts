@@ -8,6 +8,7 @@ const REMOTE_REQUEST_URL_PATTERNS = ["http://*/*", "https://*/*", "ws://*/*", "w
 export interface MainWindowRequestHeaderPolicy {
   readonly desktopOrigin: string;
   readonly mainWebContentsId: number;
+  readonly isTrustedWebContentsId?: ((webContentsId: number) => boolean) | undefined;
   readonly clerkFrontendApiHostname?: string | undefined;
   readonly devServerOrigin?: string | undefined;
   readonly isDevelopment: boolean;
@@ -92,7 +93,11 @@ export function stripDesktopOriginHeaders(
   policy: MainWindowRequestHeaderPolicy,
   details: MainWindowRequestHeaderDetails,
 ): Record<string, string> | undefined {
-  if (details.webContentsId !== policy.mainWebContentsId) return undefined;
+  if (details.webContentsId === undefined) return undefined;
+  const trustedSender =
+    details.webContentsId === policy.mainWebContentsId ||
+    policy.isTrustedWebContentsId?.(details.webContentsId) === true;
+  if (!trustedSender) return undefined;
   if (isSubframe(details)) return undefined;
   if (!hasExactDesktopOriginHeader(details.requestHeaders, policy.desktopOrigin)) {
     return undefined;
@@ -112,18 +117,84 @@ export function stripDesktopOriginHeaders(
   return nextHeaders;
 }
 
+interface SessionHeaderRegistry {
+  readonly webContentsIds: Set<number>;
+  policy: Omit<MainWindowRequestHeaderPolicy, "mainWebContentsId" | "isTrustedWebContentsId">;
+}
+
+const sessionRegistries = new WeakMap<
+  Pick<Electron.Session, "webRequest">,
+  SessionHeaderRegistry
+>();
+
+/**
+ * Registers a trusted app window's `webContentsId` on `session.webRequest.onBeforeSendHeaders`
+ * so multiple top-level app windows (T3 Code main window + Wagent window) share the single
+ * Electron session listener without overwriting or prematurely detaching each other.
+ */
+export function registerTrustedWindowRemoteRequestHeaders(
+  session: Pick<Electron.Session, "webRequest">,
+  policy: MainWindowRequestHeaderPolicy,
+): () => void {
+  let registry = sessionRegistries.get(session);
+  if (registry === undefined) {
+    const webContentsIds = new Set<number>([policy.mainWebContentsId]);
+    registry = {
+      webContentsIds,
+      policy: {
+        desktopOrigin: policy.desktopOrigin,
+        clerkFrontendApiHostname: policy.clerkFrontendApiHostname,
+        devServerOrigin: policy.devServerOrigin,
+        isDevelopment: policy.isDevelopment,
+      },
+    };
+    sessionRegistries.set(session, registry);
+    session.webRequest.onBeforeSendHeaders(
+      { urls: REMOTE_REQUEST_URL_PATTERNS },
+      (details, callback) => {
+        const active = sessionRegistries.get(session);
+        if (active === undefined) {
+          callback({});
+          return;
+        }
+        const requestHeaders = stripDesktopOriginHeaders(
+          {
+            ...active.policy,
+            mainWebContentsId: -1,
+            isTrustedWebContentsId: (id) => active.webContentsIds.has(id),
+          },
+          details,
+        );
+        callback(requestHeaders === undefined ? {} : { requestHeaders });
+      },
+    );
+  } else {
+    registry.webContentsIds.add(policy.mainWebContentsId);
+    registry.policy = {
+      desktopOrigin: policy.desktopOrigin,
+      clerkFrontendApiHostname: policy.clerkFrontendApiHostname,
+      devServerOrigin: policy.devServerOrigin,
+      isDevelopment: policy.isDevelopment,
+    };
+  }
+
+  let detached = false;
+  return () => {
+    if (detached) return;
+    detached = true;
+    const active = sessionRegistries.get(session);
+    if (active === undefined) return;
+    active.webContentsIds.delete(policy.mainWebContentsId);
+    if (active.webContentsIds.size === 0) {
+      sessionRegistries.delete(session);
+      session.webRequest.onBeforeSendHeaders(null);
+    }
+  };
+}
+
 export function installMainWindowRemoteRequestHeaderPolicy(
   session: Pick<Electron.Session, "webRequest">,
   policy: MainWindowRequestHeaderPolicy,
 ): () => void {
-  session.webRequest.onBeforeSendHeaders(
-    { urls: REMOTE_REQUEST_URL_PATTERNS },
-    (details, callback) => {
-      const requestHeaders = stripDesktopOriginHeaders(policy, details);
-      callback(requestHeaders === undefined ? {} : { requestHeaders });
-    },
-  );
-  return () => {
-    session.webRequest.onBeforeSendHeaders(null);
-  };
+  return registerTrustedWindowRemoteRequestHeaders(session, policy);
 }

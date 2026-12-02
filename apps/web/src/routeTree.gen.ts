@@ -10,13 +10,17 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as WelcomeRouteImport } from './routes/welcome'
+import { Route as WagentWindowRouteImport } from './routes/wagent-window'
 import { Route as PairRouteImport } from './routes/pair'
 import { Route as GuestRouteImport } from './routes/guest'
 import { Route as ConnectAgentRouteImport } from './routes/connect-agent'
 import { Route as ConnectRouteImport } from './routes/connect'
 import { Route as ApproveAgentRouteImport } from './routes/approve-agent'
 import { Route as ChatRouteImport } from './routes/_chat'
+import { Route as WagentWindowIndexRouteImport } from './routes/wagent-window.index'
 import { Route as ChatIndexRouteImport } from './routes/_chat.index'
+import { Route as WagentWindowStudyRouteImport } from './routes/wagent-window.study'
+import { Route as WagentWindowIntelRouteImport } from './routes/wagent-window.intel'
 import { Route as ProjectsProjectKeyRouteImport } from './routes/projects.$projectKey'
 import { Route as ChatWorkflowsRouteImport } from './routes/_chat.workflows'
 import { Route as ChatWagentRouteImport } from './routes/_chat.wagent'
@@ -27,6 +31,7 @@ import { Route as ChatNewRouteImport } from './routes/_chat.new'
 import { Route as ChatLibraryRouteImport } from './routes/_chat.library'
 import { Route as ChatIssuesRouteImport } from './routes/_chat.issues'
 import { Route as ChatLibraryIndexRouteImport } from './routes/_chat.library.index'
+import { Route as WagentWindowReadEntryIdRouteImport } from './routes/wagent-window.read.$entryId'
 import { Route as ThreadsEnvironmentIdThreadIdRouteImport } from './routes/threads.$environmentId.$threadId'
 import { Route as ChatSettingsWorktreesRouteImport } from './routes/_chat.settings.worktrees'
 import { Route as ChatSettingsVoiceRouteImport } from './routes/_chat.settings.voice'
@@ -65,6 +70,11 @@ const WelcomeRoute = WelcomeRouteImport.update({
   path: '/welcome',
   getParentRoute: () => rootRouteImport,
 } as any)
+const WagentWindowRoute = WagentWindowRouteImport.update({
+  id: '/wagent-window',
+  path: '/wagent-window',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const PairRoute = PairRouteImport.update({
   id: '/pair',
   path: '/pair',
@@ -94,10 +104,25 @@ const ChatRoute = ChatRouteImport.update({
   id: '/_chat',
   getParentRoute: () => rootRouteImport,
 } as any)
+const WagentWindowIndexRoute = WagentWindowIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => WagentWindowRoute,
+} as any)
 const ChatIndexRoute = ChatIndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => ChatRoute,
+} as any)
+const WagentWindowStudyRoute = WagentWindowStudyRouteImport.update({
+  id: '/study',
+  path: '/study',
+  getParentRoute: () => WagentWindowRoute,
+} as any)
+const WagentWindowIntelRoute = WagentWindowIntelRouteImport.update({
+  id: '/intel',
+  path: '/intel',
+  getParentRoute: () => WagentWindowRoute,
 } as any)
 const ProjectsProjectKeyRoute = ProjectsProjectKeyRouteImport.update({
   id: '/projects/$projectKey',
@@ -148,6 +173,11 @@ const ChatLibraryIndexRoute = ChatLibraryIndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => ChatLibraryRoute,
+} as any)
+const WagentWindowReadEntryIdRoute = WagentWindowReadEntryIdRouteImport.update({
+  id: '/read/$entryId',
+  path: '/read/$entryId',
+  getParentRoute: () => WagentWindowRoute,
 } as any)
 const ThreadsEnvironmentIdThreadIdRoute =
   ThreadsEnvironmentIdThreadIdRouteImport.update({
@@ -326,6 +356,7 @@ export interface FileRoutesByFullPath {
   '/connect-agent': typeof ConnectAgentRoute
   '/guest': typeof GuestRoute
   '/pair': typeof PairRoute
+  '/wagent-window': typeof WagentWindowRouteWithChildren
   '/welcome': typeof WelcomeRoute
   '/issues': typeof ChatIssuesRoute
   '/library': typeof ChatLibraryRouteWithChildren
@@ -336,6 +367,9 @@ export interface FileRoutesByFullPath {
   '/wagent': typeof ChatWagentRoute
   '/workflows': typeof ChatWorkflowsRoute
   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+  '/wagent-window/intel': typeof WagentWindowIntelRoute
+  '/wagent-window/study': typeof WagentWindowStudyRoute
+  '/wagent-window/': typeof WagentWindowIndexRoute
   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/library/$itemId': typeof ChatLibraryItemIdRoute
@@ -367,6 +401,7 @@ export interface FileRoutesByFullPath {
   '/settings/voice': typeof ChatSettingsVoiceRoute
   '/settings/worktrees': typeof ChatSettingsWorktreesRoute
   '/threads/$environmentId/$threadId': typeof ThreadsEnvironmentIdThreadIdRoute
+  '/wagent-window/read/$entryId': typeof WagentWindowReadEntryIdRoute
   '/library/': typeof ChatLibraryIndexRoute
   '/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId': typeof ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute
 }
@@ -385,7 +420,10 @@ export interface FileRoutesByTo {
   '/wagent': typeof ChatWagentRoute
   '/workflows': typeof ChatWorkflowsRoute
   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+  '/wagent-window/intel': typeof WagentWindowIntelRoute
+  '/wagent-window/study': typeof WagentWindowStudyRoute
   '/': typeof ChatIndexRoute
+  '/wagent-window': typeof WagentWindowIndexRoute
   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/library/$itemId': typeof ChatLibraryItemIdRoute
@@ -417,6 +455,7 @@ export interface FileRoutesByTo {
   '/settings/voice': typeof ChatSettingsVoiceRoute
   '/settings/worktrees': typeof ChatSettingsWorktreesRoute
   '/threads/$environmentId/$threadId': typeof ThreadsEnvironmentIdThreadIdRoute
+  '/wagent-window/read/$entryId': typeof WagentWindowReadEntryIdRoute
   '/library': typeof ChatLibraryIndexRoute
   '/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId': typeof ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute
 }
@@ -428,6 +467,7 @@ export interface FileRoutesById {
   '/connect-agent': typeof ConnectAgentRoute
   '/guest': typeof GuestRoute
   '/pair': typeof PairRoute
+  '/wagent-window': typeof WagentWindowRouteWithChildren
   '/welcome': typeof WelcomeRoute
   '/_chat/issues': typeof ChatIssuesRoute
   '/_chat/library': typeof ChatLibraryRouteWithChildren
@@ -438,7 +478,10 @@ export interface FileRoutesById {
   '/_chat/wagent': typeof ChatWagentRoute
   '/_chat/workflows': typeof ChatWorkflowsRoute
   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+  '/wagent-window/intel': typeof WagentWindowIntelRoute
+  '/wagent-window/study': typeof WagentWindowStudyRoute
   '/_chat/': typeof ChatIndexRoute
+  '/wagent-window/': typeof WagentWindowIndexRoute
   '/_chat/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
   '/_chat/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/_chat/library/$itemId': typeof ChatLibraryItemIdRoute
@@ -470,6 +513,7 @@ export interface FileRoutesById {
   '/_chat/settings/voice': typeof ChatSettingsVoiceRoute
   '/_chat/settings/worktrees': typeof ChatSettingsWorktreesRoute
   '/threads/$environmentId/$threadId': typeof ThreadsEnvironmentIdThreadIdRoute
+  '/wagent-window/read/$entryId': typeof WagentWindowReadEntryIdRoute
   '/_chat/library/': typeof ChatLibraryIndexRoute
   '/_chat/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId': typeof ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute
 }
@@ -482,6 +526,7 @@ export interface FileRouteTypes {
     | '/connect-agent'
     | '/guest'
     | '/pair'
+    | '/wagent-window'
     | '/welcome'
     | '/issues'
     | '/library'
@@ -492,6 +537,9 @@ export interface FileRouteTypes {
     | '/wagent'
     | '/workflows'
     | '/projects/$projectKey'
+    | '/wagent-window/intel'
+    | '/wagent-window/study'
+    | '/wagent-window/'
     | '/$environmentId/$threadId'
     | '/draft/$draftId'
     | '/library/$itemId'
@@ -523,6 +571,7 @@ export interface FileRouteTypes {
     | '/settings/voice'
     | '/settings/worktrees'
     | '/threads/$environmentId/$threadId'
+    | '/wagent-window/read/$entryId'
     | '/library/'
     | '/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId'
   fileRoutesByTo: FileRoutesByTo
@@ -541,7 +590,10 @@ export interface FileRouteTypes {
     | '/wagent'
     | '/workflows'
     | '/projects/$projectKey'
+    | '/wagent-window/intel'
+    | '/wagent-window/study'
     | '/'
+    | '/wagent-window'
     | '/$environmentId/$threadId'
     | '/draft/$draftId'
     | '/library/$itemId'
@@ -573,6 +625,7 @@ export interface FileRouteTypes {
     | '/settings/voice'
     | '/settings/worktrees'
     | '/threads/$environmentId/$threadId'
+    | '/wagent-window/read/$entryId'
     | '/library'
     | '/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId'
   id:
@@ -583,6 +636,7 @@ export interface FileRouteTypes {
     | '/connect-agent'
     | '/guest'
     | '/pair'
+    | '/wagent-window'
     | '/welcome'
     | '/_chat/issues'
     | '/_chat/library'
@@ -593,7 +647,10 @@ export interface FileRouteTypes {
     | '/_chat/wagent'
     | '/_chat/workflows'
     | '/projects/$projectKey'
+    | '/wagent-window/intel'
+    | '/wagent-window/study'
     | '/_chat/'
+    | '/wagent-window/'
     | '/_chat/$environmentId/$threadId'
     | '/_chat/draft/$draftId'
     | '/_chat/library/$itemId'
@@ -625,6 +682,7 @@ export interface FileRouteTypes {
     | '/_chat/settings/voice'
     | '/_chat/settings/worktrees'
     | '/threads/$environmentId/$threadId'
+    | '/wagent-window/read/$entryId'
     | '/_chat/library/'
     | '/_chat/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId'
   fileRoutesById: FileRoutesById
@@ -636,6 +694,7 @@ export interface RootRouteChildren {
   ConnectAgentRoute: typeof ConnectAgentRoute
   GuestRoute: typeof GuestRoute
   PairRoute: typeof PairRoute
+  WagentWindowRoute: typeof WagentWindowRouteWithChildren
   WelcomeRoute: typeof WelcomeRoute
   ProjectsProjectKeyRoute: typeof ProjectsProjectKeyRoute
   ThreadsEnvironmentIdThreadIdRoute: typeof ThreadsEnvironmentIdThreadIdRoute
@@ -648,6 +707,13 @@ declare module '@tanstack/react-router' {
       path: '/welcome'
       fullPath: '/welcome'
       preLoaderRoute: typeof WelcomeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/wagent-window': {
+      id: '/wagent-window'
+      path: '/wagent-window'
+      fullPath: '/wagent-window'
+      preLoaderRoute: typeof WagentWindowRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/pair': {
@@ -692,12 +758,33 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/wagent-window/': {
+      id: '/wagent-window/'
+      path: '/'
+      fullPath: '/wagent-window/'
+      preLoaderRoute: typeof WagentWindowIndexRouteImport
+      parentRoute: typeof WagentWindowRoute
+    }
     '/_chat/': {
       id: '/_chat/'
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof ChatIndexRouteImport
       parentRoute: typeof ChatRoute
+    }
+    '/wagent-window/study': {
+      id: '/wagent-window/study'
+      path: '/study'
+      fullPath: '/wagent-window/study'
+      preLoaderRoute: typeof WagentWindowStudyRouteImport
+      parentRoute: typeof WagentWindowRoute
+    }
+    '/wagent-window/intel': {
+      id: '/wagent-window/intel'
+      path: '/intel'
+      fullPath: '/wagent-window/intel'
+      preLoaderRoute: typeof WagentWindowIntelRouteImport
+      parentRoute: typeof WagentWindowRoute
     }
     '/projects/$projectKey': {
       id: '/projects/$projectKey'
@@ -768,6 +855,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/library/'
       preLoaderRoute: typeof ChatLibraryIndexRouteImport
       parentRoute: typeof ChatLibraryRoute
+    }
+    '/wagent-window/read/$entryId': {
+      id: '/wagent-window/read/$entryId'
+      path: '/read/$entryId'
+      fullPath: '/wagent-window/read/$entryId'
+      preLoaderRoute: typeof WagentWindowReadEntryIdRouteImport
+      parentRoute: typeof WagentWindowRoute
     }
     '/threads/$environmentId/$threadId': {
       id: '/threads/$environmentId/$threadId'
@@ -1107,6 +1201,24 @@ const ChatRouteChildren: ChatRouteChildren = {
 
 const ChatRouteWithChildren = ChatRoute._addFileChildren(ChatRouteChildren)
 
+interface WagentWindowRouteChildren {
+  WagentWindowIntelRoute: typeof WagentWindowIntelRoute
+  WagentWindowStudyRoute: typeof WagentWindowStudyRoute
+  WagentWindowIndexRoute: typeof WagentWindowIndexRoute
+  WagentWindowReadEntryIdRoute: typeof WagentWindowReadEntryIdRoute
+}
+
+const WagentWindowRouteChildren: WagentWindowRouteChildren = {
+  WagentWindowIntelRoute: WagentWindowIntelRoute,
+  WagentWindowStudyRoute: WagentWindowStudyRoute,
+  WagentWindowIndexRoute: WagentWindowIndexRoute,
+  WagentWindowReadEntryIdRoute: WagentWindowReadEntryIdRoute,
+}
+
+const WagentWindowRouteWithChildren = WagentWindowRoute._addFileChildren(
+  WagentWindowRouteChildren,
+)
+
 const rootRouteChildren: RootRouteChildren = {
   ChatRoute: ChatRouteWithChildren,
   ApproveAgentRoute: ApproveAgentRoute,
@@ -1114,6 +1226,7 @@ const rootRouteChildren: RootRouteChildren = {
   ConnectAgentRoute: ConnectAgentRoute,
   GuestRoute: GuestRoute,
   PairRoute: PairRoute,
+  WagentWindowRoute: WagentWindowRouteWithChildren,
   WelcomeRoute: WelcomeRoute,
   ProjectsProjectKeyRoute: ProjectsProjectKeyRoute,
   ThreadsEnvironmentIdThreadIdRoute: ThreadsEnvironmentIdThreadIdRoute,

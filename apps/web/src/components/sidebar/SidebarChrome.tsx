@@ -1,7 +1,6 @@
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
-  BookOpenIcon,
   BotIcon,
   ChartNoAxesColumnIcon,
   SettingsIcon,
@@ -51,6 +50,8 @@ import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPr
 import { readIssueListPreferences } from "../issue/issueListPreferences";
 import { IssueGlyph } from "../issue/issuePresentation";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
+import { openWagentWindow } from "~/wagentWindow/openWagentWindow";
+import { useEffectiveWagentStatus, WagentStatusDot } from "~/wagentWindow/WagentStatusDot";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
@@ -253,18 +254,17 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const canReadLibrary = useAnyLibraryReadable();
   const wagentSupported = useWagentSupported();
   const canReadWagent = useAnyWagentReadable();
+  const wagentStatus = useEffectiveWagentStatus();
+  const wagentEntryVisible =
+    (researchLibrarySupported && canReadLibrary) || (wagentSupported && canReadWagent);
   const closeMobileSidebar = () => {
     if (isMobile) {
       setOpenMobile(false);
     }
   };
-  const handleLibraryClick = () => {
-    closeMobileSidebar();
-    void navigate({ to: "/library" });
-  };
   const handleWagentClick = () => {
     closeMobileSidebar();
-    void navigate({ to: "/wagent" });
+    void openWagentWindow();
   };
   const handlePullRequestsClick = () => {
     closeMobileSidebar();
@@ -326,17 +326,27 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
               onClick={handleIssuesClick}
             />
           ) : null}
-          {researchLibrarySupported && canReadLibrary ? (
+          {wagentEntryVisible ? (
             <SidebarUtilityItem
-              icon={<BookOpenIcon />}
-              label={gt("Library", { $context: "sidebar link to the research library" })}
-              onClick={handleLibraryClick}
-            />
-          ) : null}
-          {wagentSupported && canReadWagent ? (
-            <SidebarUtilityItem
-              icon={<BotIcon />}
-              label={gt("Wagent", { $context: "sidebar link to the personal Wagent dispatcher" })}
+              icon={
+                <span className="relative inline-flex items-center justify-center">
+                  <BotIcon className="size-4" />
+                  {wagentStatus.state !== "idle" ? (
+                    <WagentStatusDot
+                      state={wagentStatus.state}
+                      className="absolute -top-0.5 -right-0.5 size-1.5"
+                    />
+                  ) : null}
+                </span>
+              }
+              label={
+                wagentStatus.pendingApprovals > 0
+                  ? gt("Wagent (approval pending)")
+                  : gt("Wagent", {
+                      $context:
+                        "sidebar button opening the standalone Wagent intelligence and study window",
+                    })
+              }
               onClick={handleWagentClick}
             />
           ) : null}

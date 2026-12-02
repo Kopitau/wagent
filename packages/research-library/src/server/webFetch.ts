@@ -13,9 +13,39 @@ import {
 } from "../types.ts";
 import { normalizeLibraryUrl } from "../validation.ts";
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 25_000;
 const DEFAULT_MAX_REDIRECTS = 5;
 const DEFAULT_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+// Clash / Mihomo / Surge / sing-box TUN Fake-IP pool (RFC 2544 benchmarking range).
+// Rejected for literal IPs and local hostnames, permitted only when a public FQDN
+// resolves through the local OS TUN DNS proxy.
+const tunFakeIpV4 = new NodeNet.BlockList();
+tunFakeIpV4.addSubnet("198.18.0.0", 15, "ipv4");
+
+const NON_PUBLIC_HOSTNAME_SUFFIXES = [
+  ".local",
+  ".localhost",
+  ".internal",
+  ".lan",
+  ".home.arpa",
+  ".localdomain",
+  ".arpa",
+  ".invalid",
+  ".test",
+] as const;
+
+function isLikelyPublicHostname(host: string): boolean {
+  if (!host || host === "localhost" || !host.includes(".")) return false;
+  if (NodeNet.isIP(host) !== 0) return false;
+  const trimmed = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (!trimmed.includes(".")) return false;
+  return !NON_PUBLIC_HOSTNAME_SUFFIXES.some((suffix) => trimmed.endsWith(suffix));
+}
+
+function isTunFakeIpAddress(address: string): boolean {
+  return NodeNet.isIP(address) === 4 && tunFakeIpV4.check(address, "ipv4");
+}
 
 // IANA special-purpose IPv4 & IPv6 non-globally-routable ranges.
 // Intentionally does NOT inherit any webhook test allowlist.
@@ -156,9 +186,14 @@ export async function resolveAndPinPublicAddress(
   } catch {
     throw new LibrarySsrfRejectedError(host, `${host} could not be resolved.`);
   }
+  const allowTunFakeIp = isLikelyPublicHostname(host);
   if (
     resolved.length === 0 ||
-    !resolved.every((entry) => isGloballyRoutableAddress(entry.address))
+    !resolved.every(
+      (entry) =>
+        isGloballyRoutableAddress(entry.address) ||
+        (allowTunFakeIp && isTunFakeIpAddress(entry.address)),
+    )
   ) {
     throw new LibrarySsrfRejectedError(host, `${host} resolved to a non-public address.`);
   }

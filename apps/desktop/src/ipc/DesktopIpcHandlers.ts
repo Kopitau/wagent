@@ -92,6 +92,16 @@ import {
   uninstallCliCommand,
   addCliCommandToPath,
 } from "./methods/cliCommand.ts";
+import {
+  ackHandoff,
+  broadcastWagentStatus,
+  getMainActiveContext,
+  getWagentStatus,
+  handoffToMain,
+  openWagentWindow,
+  reportMainActiveContext,
+  setHandoffReady,
+} from "./methods/wagentWindow.ts";
 
 export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers")(function* () {
   const ipc = yield* DesktopIpc.DesktopIpc;
@@ -182,6 +192,14 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(installCliCommand);
   yield* ipc.handle(uninstallCliCommand);
   yield* ipc.handle(addCliCommandToPath);
+  yield* ipc.handle(openWagentWindow);
+  yield* ipc.handle(broadcastWagentStatus);
+  yield* ipc.handle(getWagentStatus);
+  yield* ipc.handle(reportMainActiveContext);
+  yield* ipc.handle(getMainActiveContext);
+  yield* ipc.handle(setHandoffReady);
+  yield* ipc.handle(handoffToMain);
+  yield* ipc.handle(ackHandoff);
   for (const previewMethod of PreviewIpc.methods) {
     // Explicit types preserve the error/service union of these heterogeneous preview methods.
     yield* ipc.handle<
