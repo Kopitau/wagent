@@ -172,7 +172,7 @@ describe("TelegramChannel dual-surface sync and pairing", () => {
           chatId,
           text,
           messageId,
-          hasKeyboard: Boolean(extra?.reply_markup?.inline_keyboard.length),
+          hasKeyboard: Boolean(extra?.reply_markup?.inline_keyboard?.length),
         });
         sentWaiters.shift()?.();
         return { message_id: messageId };
@@ -272,6 +272,7 @@ describe("TelegramChannel dual-surface sync and pairing", () => {
       timeoutMs: 5_000,
     });
     await secondSent;
+    const secondPromptMessage = sentMessages.at(-1)!;
     const secondEdited = waitForNextEdit();
     await channel.processUpdate({
       update_id: 3,
@@ -279,6 +280,10 @@ describe("TelegramChannel dual-surface sync and pairing", () => {
         id: "cb-1",
         from: { id: 42 },
         data: `no:${second.approval.id}`,
+        message: {
+          message_id: secondPromptMessage.messageId,
+          chat: { id: secondPromptMessage.chatId, type: "private" },
+        },
       },
     });
     expect(await second.decision).toBe(false);

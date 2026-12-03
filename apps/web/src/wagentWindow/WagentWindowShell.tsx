@@ -1,7 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { Outlet, useLocation, useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
-import { BookOpenIcon, NewspaperIcon } from "lucide-react";
+import { BookOpenIcon, BotIcon, NewspaperIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { resolveActiveLibraryEnvironmentId } from "~/components/library/libraryFormatting.logic";
@@ -88,6 +88,11 @@ export function WagentWindowShell({
         void navigate({ to: "/wagent-window/study" });
         return;
       }
+      if (!event.shiftKey && event.key === "3") {
+        event.preventDefault();
+        void navigate({ to: "/wagent-window/bots" });
+        return;
+      }
       if (!event.shiftKey && event.key.toLowerCase() === "j") {
         event.preventDefault();
         setDrawerOpen((prev) => !prev);
@@ -99,7 +104,8 @@ export function WagentWindowShell({
 
   const isStudyActive =
     pathname.startsWith("/wagent-window/study") || pathname.startsWith("/wagent-window/read/");
-  const isIntelActive = !isStudyActive;
+  const isBotsActive = pathname.startsWith("/wagent-window/bots");
+  const isIntelActive = !isStudyActive && !isBotsActive;
 
   const contextValue = {
     environmentId: activeEnvironmentId,
@@ -172,6 +178,20 @@ export function WagentWindowShell({
                 <BookOpenIcon className="size-3.5" />
                 <T>Study & DeepRead</T>
               </button>
+              <button
+                type="button"
+                data-testid="wagent-tab-bots"
+                onClick={() => void navigate({ to: "/wagent-window/bots" })}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition",
+                  isBotsActive
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <BotIcon className="size-3.5" />
+                <T>Bots</T>
+              </button>
             </nav>
           </div>
 
@@ -185,7 +205,9 @@ export function WagentWindowShell({
                 placeholder={
                   isIntelActive
                     ? gt("Filter intelligence items...")
-                    : gt("Filter subjects, plans, or papers...")
+                    : isBotsActive
+                      ? gt("Filter bots...")
+                      : gt("Filter subjects, plans, or papers...")
                 }
               />
             </div>
@@ -236,6 +258,7 @@ export function WagentWindowShell({
           </main>
           {drawerOpen ? (
             <WagentDrawer
+              key={activeEnvironmentId ?? "none"}
               open={drawerOpen}
               onClose={() => setDrawerOpen(false)}
               environmentId={activeEnvironmentId}

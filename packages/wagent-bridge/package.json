@@ -13,7 +13,9 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
-    "@t3tools/wkb-bridge": "workspace:*"
+    "@larksuiteoapi/node-sdk": "1.77.0",
+    "@t3tools/wkb-bridge": "workspace:*",
+    "axios": "1.16.0"
   },
   "devDependencies": {
     "@types/node": "catalog:",

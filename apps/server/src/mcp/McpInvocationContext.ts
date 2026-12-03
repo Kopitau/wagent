@@ -34,6 +34,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** True when thread lineage could not be read at credential issuance; request-time auth must re-verify or fail closed. */
+  readonly lineageUnverified?: boolean;
 }
 
 export interface McpClientCaller {
@@ -164,6 +166,16 @@ export interface McpInvocationScope {
   readonly origin?: string | undefined;
   /** False when the calling thread's project is on no forge T3 reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
+  /** Set when the calling thread belongs to a Wagent Bot (`wagent-bot:<botId>`); `/mcp` resolves it per request. */
+  readonly wagentBotId?: string | undefined;
+  /** Per-request M4 capability policy for a Wagent Bot caller (fail-closed defaults when absent). */
+  readonly wagentBotPolicy?:
+    | {
+        readonly enableBrowser: boolean;
+        readonly allowedProjectIds: ReadonlyArray<string>;
+        readonly isDelegatedCodingThread: boolean;
+      }
+    | undefined;
 }
 
 /**
@@ -251,6 +263,50 @@ export const hiddenWithoutForge = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.forge !== false;
+};
+
+/** `McpSchema.EnabledWhen` for Wagent Bot-only MCP tools (hidden from regular threads, subagents, coding workers, and outside clients). */
+export const visibleOnlyToWagentBots = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return (
+    scope?.wagentBotId !== undefined &&
+    scope.thread?.subagent !== true &&
+    scope.wagentBotPolicy?.isDelegatedCodingThread !== true
+  );
+};
+
+/** `McpSchema.EnabledWhen` for Wagent Bot memory/interaction tools (Bot-only and hidden from delegated subagents and coding workers). */
+export const visibleOnlyToWagentBotNonSubagent = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return (
+    scope?.wagentBotId !== undefined &&
+    scope.thread?.subagent !== true &&
+    scope.wagentBotPolicy?.isDelegatedCodingThread !== true
+  );
+};
+
+/** Reads the current request fiber's Wagent Bot scope for tool_search visibility filtering. */
+export const currentWagentBotScope = ():
+  | {
+      readonly wagentBotId: string;
+      readonly isSubagent: boolean;
+      readonly enableBrowser: boolean;
+      readonly hasAllowedProjects: boolean;
+      readonly isDelegatedCodingThread: boolean;
+    }
+  | undefined => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  if (scope?.wagentBotId === undefined) return undefined;
+  return {
+    wagentBotId: scope.wagentBotId,
+    isSubagent: scope.thread?.subagent === true,
+    enableBrowser: scope.wagentBotPolicy?.enableBrowser === true,
+    hasAllowedProjects: (scope.wagentBotPolicy?.allowedProjectIds.length ?? 0) > 0,
+    isDelegatedCodingThread: scope.wagentBotPolicy?.isDelegatedCodingThread === true,
+  };
 };
 
 export type McpCapabilityError<C extends McpCapability> = C extends "preview"

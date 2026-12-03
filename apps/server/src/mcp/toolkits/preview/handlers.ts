@@ -10,6 +10,8 @@ import {
   PreviewAutomationRecordingArtifact,
   PreviewAutomationActInputs,
   OrchestratorMcpFailure,
+  isWagentBotBrowserProfileId,
+  wagentBotBrowserProfileId,
   type ToolActivityIcon,
   type ThreadId,
   type PreviewAutomationOperation,
@@ -189,31 +191,81 @@ export const claimPreviewRecording = Effect.fn("PreviewToolkit.claimRecording")(
   return { ...recording, id: finalId, path: finalPath };
 });
 
+function sanitizeStatusForWagentBot<T extends PreviewAutomationStatus>(
+  status: T,
+  botId: string | undefined,
+): T {
+  if (botId === undefined) return status;
+  const isolatedId = wagentBotBrowserProfileId(botId);
+  return {
+    ...status,
+    profiles: [{ id: isolatedId, name: `Wagent Bot (${botId})` }],
+    defaultProfileId: isolatedId,
+  };
+}
+
 const handlers = {
   preview_dialog: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("dialog", input),
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const status = yield* invokeTargeted<PreviewAutomationStatus>("dialog", input);
+      return sanitizeStatusForWagentBot(status, scope.wagentBotId);
+    }),
   ),
   preview_status: McpToolAccess.readsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("status", input ?? {}),
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const status = yield* invokeTargeted<PreviewAutomationStatus>("status", input ?? {});
+      return sanitizeStatusForWagentBot(status, scope.wagentBotId);
+    }),
   ),
   // Models often pass a dev server as both `url` and `target`; the target knows the environment.
   preview_open: McpToolAccess.actsAsCaller(({ target, url, ...input }) =>
     Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const botId = scope.wagentBotId;
+      let effectiveInput = input;
+      if (botId !== undefined) {
+        const expectedProfileId = wagentBotBrowserProfileId(botId);
+        if (input.profileId !== undefined && input.profileId !== expectedProfileId) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Wagent Bot '${botId}' must use its dedicated isolated browser profile ('${expectedProfileId}') and cannot select '${input.profileId}'.`,
+          });
+        }
+        effectiveInput = { ...input, profileId: expectedProfileId };
+      } else if (isWagentBotBrowserProfileId(input.profileId)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "Reserved Wagent Bot browser profiles cannot be opened outside that Bot.",
+        });
+      }
       const opened = yield* invokeTargeted<PreviewAutomationStatus>(
         "open",
         normalizePreviewOpenInput(
-          target === undefined && url !== undefined ? { ...input, url } : input,
+          target === undefined && url !== undefined ? { ...effectiveInput, url } : effectiveInput,
         ),
       );
-      if (target === undefined || opened.tabId === null) return opened;
-      return yield* invokeTargeted<PreviewAutomationStatus>("navigate", {
+      if (target === undefined || opened.tabId === null) {
+        return sanitizeStatusForWagentBot(opened, botId);
+      }
+      const navigated = yield* invokeTargeted<PreviewAutomationStatus>("navigate", {
         target,
         tabId: opened.tabId,
       });
+      return sanitizeStatusForWagentBot(navigated, botId);
     }),
   ),
   preview_navigate: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("navigate", input, input.timeoutMs),
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const status = yield* invokeTargeted<PreviewAutomationStatus>(
+        "navigate",
+        input,
+        input.timeoutMs,
+      );
+      return sanitizeStatusForWagentBot(status, scope.wagentBotId);
+    }),
   ),
   preview_resize: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationResizeResult>("resize", input, input.timeoutMs),

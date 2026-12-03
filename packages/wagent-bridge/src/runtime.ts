@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off -- Pure non-Effect Wagent runtime manages workspace dirs, state JSON, and exports containment.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off -- Pure non-Effect Wagent runtime manages workspace dirs, state JSON, bounded shutdown, and exports containment.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -8,7 +8,9 @@ import { runWkbExport } from "@t3tools/wkb-bridge";
 import type { WkbExportResult } from "@t3tools/wkb-bridge";
 
 import { ApprovalHub } from "./approvalHub.ts";
+import { atomicWriteFile, atomicWriteJson, FileWriteQueue } from "./atomicFs.ts";
 import { WagentBridgeError } from "./errors.ts";
+import { openContainedFileForSend } from "./fileContainment.ts";
 import { createPiSubprocessExecutor } from "./piWorker.ts";
 import type {
   WagentApprovalDecisionSource,
@@ -80,9 +82,22 @@ export interface WagentRuntimeOptions {
   readonly wkbExportImpl?: typeof runWkbExport | undefined;
 }
 
+export interface WagentRunProgressCallbacks {
+  readonly onText?: ((chunk: string) => void) | undefined;
+  readonly onTool?: ((label: string) => void) | undefined;
+}
+
 interface QueuedTask {
   readonly run: WagentRunRecord;
-  readonly onFile?: ((filePath: string, caption?: string) => Promise<void>) | undefined;
+  readonly onFile?:
+    | ((
+        filePath: string,
+        caption?: string,
+        preloadedBytes?: Uint8Array,
+        signal?: AbortSignal,
+      ) => Promise<void>)
+    | undefined;
+  readonly onProgress?: WagentRunProgressCallbacks | undefined;
   readonly resolveFinished: (run: WagentRunRecord) => void;
 }
 
@@ -299,6 +314,7 @@ export class WagentRuntime {
   readonly #approvalTimeoutOverrideMs: number | undefined;
   readonly #wkbExportImpl: typeof runWkbExport;
   readonly #approvalHub = new ApprovalHub();
+  readonly #writeQueue = new FileWriteQueue();
   readonly #listeners = new Set<(event: WagentBridgeEvent) => void>();
   readonly #queue: Array<QueuedTask> = [];
 
@@ -308,8 +324,12 @@ export class WagentRuntime {
   #pendingConfigRewrite = false;
   #sessionId: string = NodeCrypto.randomUUID();
   #recentRuns: Array<WagentRunRecord> = [];
+  #cachedExports: ReadonlyArray<WagentExportFile> = [];
   #activeRun: WagentRunRecord | null = null;
   #activeAbort: AbortController | null = null;
+  #activeRunPromise: Promise<void> | null = null;
+  #disposing = false;
+  #disposed = false;
   #processing = false;
   #unsubscribeApproval: () => void;
 
@@ -487,8 +507,13 @@ export class WagentRuntime {
     };
   }
 
-  async getSnapshot(): Promise<WagentRuntimeSnapshot> {
+  async refreshExports(): Promise<ReadonlyArray<WagentExportFile>> {
     const exportsList = await this.listExports();
+    this.#cachedExports = exportsList;
+    return exportsList;
+  }
+
+  getSnapshotSync(): WagentRuntimeSnapshot {
     return {
       running: this.#activeRun !== null,
       sessionId: this.#sessionId,
@@ -496,18 +521,34 @@ export class WagentRuntime {
       queuedRuns: this.#queue.map((item) => item.run),
       recentRuns: [...this.#recentRuns],
       pendingApprovals: this.#approvalHub.listPending(),
-      exports: exportsList,
+      exports: [...this.#cachedExports],
       config: this.#config,
       agentDirReady: NodeFS.existsSync(NodePath.join(this.#config.agentDir, "package.json")),
       kbDirReady: NodeFS.existsSync(NodePath.join(this.#config.kbDir, "pyproject.toml")),
     };
   }
 
+  async getSnapshot(): Promise<WagentRuntimeSnapshot> {
+    await this.refreshExports();
+    return this.getSnapshotSync();
+  }
+
   enqueue(input: {
     readonly prompt: string;
     readonly source: WagentDispatchSource;
-    readonly onFile?: ((filePath: string, caption?: string) => Promise<void>) | undefined;
+    readonly onFile?:
+      | ((
+          filePath: string,
+          caption?: string,
+          preloadedBytes?: Uint8Array,
+          signal?: AbortSignal,
+        ) => Promise<void>)
+      | undefined;
+    readonly onProgress?: WagentRunProgressCallbacks | undefined;
   }): { readonly run: WagentRunRecord; readonly completed: Promise<WagentRunRecord> } {
+    if (this.#disposing) {
+      throw new WagentBridgeError("unavailable", "Wagent runtime is shutting down.");
+    }
     const prompt = input.prompt.trim();
     if (!prompt) {
       throw new WagentBridgeError("validation", "Prompt must not be empty.");
@@ -541,6 +582,7 @@ export class WagentRuntime {
     this.#queue.push({
       run,
       onFile: input.onFile,
+      onProgress: input.onProgress,
       resolveFinished,
     });
     this.#emit({ type: "status_changed" });
@@ -683,10 +725,14 @@ export class WagentRuntime {
   async convertToDoc(input: {
     readonly source: string;
     readonly pdf?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{
     readonly result: WkbExportResult;
     readonly savedFiles: ReadonlyArray<WagentExportFile>;
   }> {
+    if (input.signal?.aborted) {
+      throw new WagentBridgeError("aborted", "Document conversion aborted.");
+    }
     await NodeFSP.mkdir(this.exportsDir, { recursive: true });
     const exported = await this.#wkbExportImpl(
       {
@@ -699,8 +745,12 @@ export class WagentRuntime {
         uvBinary: this.#uvBinary,
         env: this.#env,
         allowedLocalRoots: [this.#config.workspace],
+        signal: input.signal,
       },
     );
+    if (input.signal?.aborted) {
+      throw new WagentBridgeError("aborted", "Document conversion aborted.");
+    }
 
     const exportsRoot = await NodeFSP.realpath(this.exportsDir);
     const savedFiles: Array<WagentExportFile> = [];
@@ -718,6 +768,9 @@ export class WagentRuntime {
     await registerIfInsideExports(exported.pdfPath);
 
     if (savedFiles.length === 0) {
+      if (input.signal?.aborted) {
+        throw new WagentBridgeError("aborted", "Document conversion aborted.");
+      }
       const slug =
         (exported.title || "export")
           .replaceAll(/[^\w\-\u4e00-\u9fff]+/g, "_")
@@ -725,16 +778,21 @@ export class WagentRuntime {
           .slice(0, 64) || "export";
       const stamp = new Date().toISOString().replaceAll(/[:.]/g, "-").slice(0, 19);
       const mdName = `${stamp}_${slug}.md`;
-      await NodeFSP.writeFile(NodePath.join(this.exportsDir, mdName), exported.markdown, "utf8");
+      await atomicWriteFile(NodePath.join(this.exportsDir, mdName), exported.markdown, {
+        mode: 0o600,
+      });
       const mdResolved = await this.resolveExportFile(mdName);
       savedFiles.push(mdResolved.file);
     }
 
+    await this.refreshExports().catch(() => undefined);
     this.#emit({ type: "status_changed" });
     return { result: exported, savedFiles };
   }
 
-  async dispose(): Promise<void> {
+  async dispose(options?: { readonly graceMs?: number | undefined }): Promise<void> {
+    this.#disposing = true;
+    const graceMs = Math.max(50, options?.graceMs ?? 3_000);
     if (this.#activeAbort) {
       this.#activeAbort.abort();
     }
@@ -753,7 +811,18 @@ export class WagentRuntime {
     }
     this.#unsubscribeApproval();
     this.#approvalHub.dispose();
+    if (this.#activeRunPromise) {
+      await Promise.race([
+        this.#activeRunPromise.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, graceMs);
+          timer.unref?.();
+        }),
+      ]);
+    }
+    this.#disposed = true;
     await this.#executor.dispose?.();
+    await this.#writeQueue.drainAll();
     this.#listeners.clear();
   }
 
@@ -761,10 +830,18 @@ export class WagentRuntime {
     if (this.#processing) return;
     this.#processing = true;
     try {
-      while (this.#queue.length > 0) {
+      while (this.#queue.length > 0 && !this.#disposing) {
         const task = this.#queue.shift();
         if (!task) break;
-        await this.#executeTask(task);
+        const runPromise = this.#executeTask(task);
+        this.#activeRunPromise = runPromise;
+        try {
+          await runPromise;
+        } finally {
+          if (this.#activeRunPromise === runPromise) {
+            this.#activeRunPromise = null;
+          }
+        }
       }
     } finally {
       this.#processing = false;
@@ -815,6 +892,11 @@ export class WagentRuntime {
                 updatedAt: new Date().toISOString(),
               };
             }
+            try {
+              task.onProgress?.onText?.(chunk);
+            } catch {
+              // Progress callbacks are best-effort and must not abort runs.
+            }
           },
           onTool: (label) => {
             this.#pushRunStep(startedRun.id, {
@@ -822,6 +904,11 @@ export class WagentRuntime {
               kind: "tool",
               text: label,
             });
+            try {
+              task.onProgress?.onTool?.(label);
+            } catch {
+              // Progress callbacks are best-effort and must not abort runs.
+            }
           },
           onError: (message) => {
             failedMessage = message;
@@ -841,11 +928,33 @@ export class WagentRuntime {
             });
             return decision;
           },
-          onSendFile: task.onFile,
+          onSendFile: task.onFile
+            ? async (filePath, caption, signal) => {
+                const effectiveSignal = signal
+                  ? AbortSignal.any([abortController.signal, signal])
+                  : abortController.signal;
+                if (effectiveSignal.aborted) {
+                  throw new WagentBridgeError("aborted", "File send aborted.");
+                }
+                const opened = await openContainedFileForSend({
+                  filePath,
+                  allowedRoots: [this.exportsDir, this.inboxDir],
+                });
+                if (effectiveSignal.aborted) {
+                  throw new WagentBridgeError("aborted", "File send aborted.");
+                }
+                await task.onFile!(opened.realPath, caption, opened.bytes, effectiveSignal);
+                return { fileName: opened.fileName, bytes: opened.size };
+              }
+            : undefined,
         },
       });
     } catch (error) {
-      if (error instanceof WagentBridgeError && error.code === "aborted") {
+      if (
+        error instanceof WagentBridgeError &&
+        error.code === "aborted" &&
+        abortController.signal.aborted
+      ) {
         failedMessage = null;
       } else {
         failedMessage = error instanceof Error ? error.message : String(error);
@@ -871,13 +980,18 @@ export class WagentRuntime {
 
     this.#activeRun = null;
     this.#activeAbort = null;
-    this.#recordFinishedRun(finishedRun);
-    try {
-      await this.#persistRuns();
-    } catch {
-      // Best-effort persistence: disk errors must never hang callers awaiting task completion.
+    if (!this.#disposed) {
+      this.#recordFinishedRun(finishedRun);
+      try {
+        await this.#persistRuns();
+      } catch {
+        // Best-effort persistence: disk errors must never hang callers awaiting task completion.
+      }
+      await this.refreshExports().catch(() => undefined);
+      if (!this.#disposed) {
+        this.#emit({ type: "run_finished", run: finishedRun });
+      }
     }
-    this.#emit({ type: "run_finished", run: finishedRun });
     task.resolveFinished(finishedRun);
   }
 
@@ -1023,27 +1137,14 @@ export class WagentRuntime {
   }
 
   async #writeConfigFile(target: WagentStoredConfig): Promise<void> {
-    await NodeFSP.mkdir(this.#stateDir, { recursive: true });
-    const tmpPath = `${this.#configPath}.tmp.${process.pid}.${NodeCrypto.randomUUID()}`;
-    try {
-      await NodeFSP.writeFile(tmpPath, `${JSON.stringify(target, null, 2)}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      await NodeFSP.rename(tmpPath, this.#configPath);
-    } catch (error) {
-      await NodeFSP.rm(tmpPath, { force: true }).catch(() => undefined);
-      throw error;
-    }
+    await atomicWriteJson(this.#configPath, target, { queue: this.#writeQueue, mode: 0o600 });
   }
 
   async #persistRuns(): Promise<void> {
-    await NodeFSP.mkdir(this.#stateDir, { recursive: true });
-    await NodeFSP.writeFile(
-      this.#runsPath,
-      `${JSON.stringify(this.#recentRuns.slice(0, MAX_STORED_RUNS), null, 2)}\n`,
-      "utf8",
-    );
+    await atomicWriteJson(this.#runsPath, this.#recentRuns.slice(0, MAX_STORED_RUNS), {
+      queue: this.#writeQueue,
+      mode: 0o600,
+    });
   }
 
   #emit(event: WagentBridgeEvent): void {

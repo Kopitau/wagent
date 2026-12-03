@@ -264,7 +264,11 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.wagentImportExportToLibrary]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentConvertToDoc]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentUpdateConfig]: AuthSettingsWriteScope,
+  [WS_METHODS.wagentBotsQuery]: AuthOrchestrationReadScope,
+  [WS_METHODS.wagentBotsMutate]: AuthSettingsWriteScope,
+  [WS_METHODS.wagentAnswerInteraction]: AuthOrchestrationOperateScope,
   [WS_METHODS.subscribeWagentEvents]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeWagentBotEvents]: AuthOrchestrationReadScope,
 } as const satisfies Readonly<Record<WsRpcMethod, AuthEnvironmentScope>>;
 
 export function requiredScopeForRpcMethod(method: string): AuthEnvironmentScope {

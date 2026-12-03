@@ -5,6 +5,8 @@ import {
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProjectId,
+  isWagentBotProjectId,
+  wagentBotProjectId,
   type TaskFolderError,
   type Project as ProjectRecord,
   type ServerProvider,
@@ -37,10 +39,13 @@ import {
 } from "@t3tools/shared/projectSettings";
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 import { resolveRuntimeMode } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import { WagentBotThreadBindings } from "../../wagentBotPolicy.ts";
+import { wagentBotIdOfThreadShell } from "../../../orchestration-v2/WagentBotAccess.ts";
 import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -187,11 +192,6 @@ const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
   return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
 });
 
-const access = Effect.gen(function* () {
-  yield* readCaller();
-  return yield* Project.ProjectService;
-});
-
 /** Settings, not the project record, hold the default model and actions that new threads use. */
 const withSavedProjectSettings = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService.pipe(
@@ -265,6 +265,30 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message:
               "scratch:true picks its own project and folder; omit projectId and workspaceStrategy.",
           });
+        const callerBotId = scope.wagentBotId ?? wagentBotIdOfThreadShell(caller);
+        const callerBotAllowedProjects = scope.wagentBotPolicy?.allowedProjectIds ?? [];
+        const callerIsDelegatedCodingWorker =
+          scope.wagentBotPolicy?.isDelegatedCodingThread === true;
+        if (callerBotId !== undefined) {
+          if (scope.thread?.subagent === true || callerIsDelegatedCodingWorker) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `Delegated workers of Wagent Bot '${callerBotId}' cannot launch new threads.`,
+            });
+          }
+          if (input.scratch === true) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `Wagent Bot '${callerBotId}' cannot launch scratch threads.`,
+            });
+          }
+          if (input.delegatedFrom !== undefined || input.workflowRun !== undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `Wagent Bot '${callerBotId}' cannot set delegatedFrom or workflowRun metadata.`,
+            });
+          }
+        }
         const projectId =
           input.scratch === true
             ? (yield* ManagedProjectFolders.ManagedProjectFolders.pipe(
@@ -278,6 +302,55 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               )).projectId
             : yield* resolveProjectId(context, input.projectId);
+        if (callerBotId !== undefined) {
+          const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+          if (yield* folders.isScratchProject(projectId)) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `Wagent Bot '${callerBotId}' cannot launch threads in the Scratch project.`,
+            });
+          }
+        }
+        const isBotOwnManagedProject =
+          callerBotId !== undefined && projectId === wagentBotProjectId(callerBotId);
+        const isBotCrossProjectCoding =
+          callerBotId !== undefined &&
+          !isBotOwnManagedProject &&
+          !isWagentBotProjectId(projectId) &&
+          callerBotAllowedProjects.includes(projectId);
+        if (callerBotId !== undefined && !isBotOwnManagedProject && !isBotCrossProjectCoding) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Wagent Bot '${callerBotId}' may launch threads only inside its own managed project or configured allowedProjectIds.`,
+          });
+        }
+        if (
+          isBotCrossProjectCoding &&
+          input.workspaceStrategy !== undefined &&
+          input.workspaceStrategy.type !== "worktree"
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Cross-project coding delegation from Wagent Bot '${callerBotId}' requires an isolated git worktree (workspaceStrategy.type='worktree' or omitted); '${input.workspaceStrategy.type}' is not allowed.`,
+          });
+        }
+        if (
+          isBotCrossProjectCoding &&
+          input.workspaceStrategy?.type === "worktree" &&
+          input.workspaceStrategy.repositories !== undefined &&
+          input.workspaceStrategy.repositories.length === 0
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Cross-project coding delegation from Wagent Bot '${callerBotId}' cannot pass an empty repositories list for worktree provisioning.`,
+          });
+        }
+        if (callerBotId === undefined && isWagentBotProjectId(projectId)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "The project was not found.",
+          });
+        }
         // A retry of an accepted launch replays it: it keeps the model it started
         // with and skips the checks only a new launch needs, which the project
         // may no longer pass, such as a base branch deleted since.
@@ -367,17 +440,36 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   (settings) => resolveProjectSettings(settings, projectId, project).settings,
                 ),
               );
-        // An outside caller that names no workspace follows the new-threads-in-a-worktree
-        // default, as the composer does.
-        const requestedStrategy =
-          workspaceStrategy === undefined &&
-          caller === undefined &&
-          project !== undefined &&
-          projectSettings !== undefined &&
-          (projectSettings.defaultThreadEnvMode ??
-            (yield* projectFileThreadEnvMode(project.workspaceRoot))) === "worktree"
-            ? yield* defaultWorktreeStrategy(project.workspaceRoot)
-            : workspaceStrategy;
+        // Cross-project Bot coding delegation ALWAYS requires an isolated git worktree; never fall back to root checkout.
+        let requestedStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+        if (isBotCrossProjectCoding && workspaceStrategy === undefined && !replaying) {
+          if (project === undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "The target project was not found for cross-project worktree delegation.",
+            });
+          }
+          const derived = yield* defaultWorktreeStrategy(project.workspaceRoot);
+          if (derived === undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `Project "${project.title}" cannot create an isolated git worktree (requires a Git repository with at least one commit and a branch HEAD). Cross-project Bot delegation cannot use the root checkout.`,
+            });
+          }
+          requestedStrategy = derived;
+        } else {
+          // An outside caller that names no workspace follows the new-threads-in-a-worktree
+          // default, as the composer does.
+          requestedStrategy =
+            workspaceStrategy === undefined &&
+            caller === undefined &&
+            project !== undefined &&
+            projectSettings !== undefined &&
+            (projectSettings.defaultThreadEnvMode ??
+              (yield* projectFileThreadEnvMode(project.workspaceRoot))) === "worktree"
+              ? yield* defaultWorktreeStrategy(project.workspaceRoot)
+              : workspaceStrategy;
+        }
         // An omitted startFromOrigin follows the new-worktree setting, as the composer and
         // t3_worktree_handoff do. Otherwise a stale local branch silently becomes the base.
         const strategy =
@@ -389,6 +481,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 startFromOrigin: projectSettings.newWorktreesStartFromOrigin,
               }
             : requestedStrategy;
+        if (isBotCrossProjectCoding && !replaying && strategy?.type !== "worktree") {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Cross-project coding delegation from Wagent Bot '${callerBotId}' requires an isolated git worktree.`,
+          });
+        }
         // Reject unresolved base refs and blocked branch names before accepting a launch; worktree provisioning happens later.
         if (!replaying && strategy?.type === "worktree")
           yield* ThreadLaunch.ThreadLaunchService.pipe(
@@ -502,6 +600,29 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         );
         const thread = result.projection.thread;
         const run = result.projection.runs.find((run) => run.userMessageId === messageId);
+        if (isBotCrossProjectCoding && callerBotId !== undefined) {
+          const bindingsOpt = yield* Effect.serviceOption(WagentBotThreadBindings);
+          if (Option.isSome(bindingsOpt) && bindingsOpt.value.recordCodingThreadLaunch) {
+            const resumeUrl = hostedThreadLink(
+              { environmentId: scope.environmentId, threadId: thread.id },
+              scope.client?.hostedAppUrl,
+            );
+            yield* bindingsOpt.value
+              .recordCodingThreadLaunch({
+                botId: callerBotId,
+                ...(scope.thread?.threadId === undefined
+                  ? {}
+                  : { callerThreadId: scope.thread.threadId }),
+                threadId: thread.id,
+                projectId: thread.projectId,
+                title: thread.title,
+                branch: thread.branch,
+                worktreePath: thread.worktreePath,
+                resumeUrl,
+              })
+              .pipe(Effect.ignore);
+          }
+        }
         return {
           threadId: thread.id,
           link: McpInvocationContext.threadLinkFor(scope, thread.id, thread.title),
@@ -516,17 +637,105 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
   ),
   t3_project_list: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const projects = yield* access;
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const { caller } = yield* readCaller();
+      const projects = yield* Project.ProjectService;
+      const callerBotId = scope.wagentBotId ?? wagentBotIdOfThreadShell(caller);
+      if (callerBotId !== undefined) {
+        const applySettings = yield* withSavedProjectSettings;
+        const managedFoldersOpt = yield* Effect.serviceOption(
+          ManagedProjectFolders.ManagedProjectFolders,
+        );
+        const targetIds: Array<ProjectId> = [];
+        if (scope.wagentBotPolicy?.isDelegatedCodingThread === true) {
+          if (caller?.projectId !== undefined && !isWagentBotProjectId(caller.projectId)) {
+            targetIds.push(caller.projectId);
+          }
+        } else {
+          targetIds.push(wagentBotProjectId(callerBotId));
+          for (const allowedId of scope.wagentBotPolicy?.allowedProjectIds ?? []) {
+            if (
+              !isWagentBotProjectId(allowedId) &&
+              !targetIds.includes(ProjectId.make(allowedId))
+            ) {
+              targetIds.push(ProjectId.make(allowedId));
+            }
+          }
+        }
+        const resolved: Array<ReturnType<typeof applySettings>> = [];
+        for (const pid of targetIds) {
+          if (
+            !isWagentBotProjectId(pid) &&
+            Option.isSome(managedFoldersOpt) &&
+            (yield* managedFoldersOpt.value.isScratchProject(pid))
+          ) {
+            continue;
+          }
+          const found = yield* projects.getById(pid).pipe(Effect.mapError(unavailable));
+          if (Option.isSome(found) && found.value.deletedAt === null) {
+            resolved.push(applySettings(found.value));
+          }
+        }
+        const cursor = input.cursor ?? 0;
+        const limit = input.limit ?? 20;
+        const slice = resolved.slice(cursor, cursor + limit);
+        return {
+          projects: slice,
+          nextCursor: cursor + slice.length < resolved.length ? cursor + slice.length : null,
+        };
+      }
       // Identities are resolved: linked environments find this side's project by repository.
       const page = yield* projects
         .listPage({ cursor: input.cursor ?? 0, limit: input.limit ?? 20 })
         .pipe(Effect.mapError(unavailable));
-      return { ...page, projects: page.projects.map(yield* withSavedProjectSettings) };
+      return {
+        ...page,
+        projects: page.projects
+          .filter((project) => !isWagentBotProjectId(project.id))
+          .map(yield* withSavedProjectSettings),
+      };
     }),
   ),
   t3_project_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const projects = yield* access;
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const { caller } = yield* readCaller();
+      const projects = yield* Project.ProjectService;
+      const callerBotId = scope.wagentBotId ?? wagentBotIdOfThreadShell(caller);
+      if (callerBotId !== undefined) {
+        const managedFoldersOpt = yield* Effect.serviceOption(
+          ManagedProjectFolders.ManagedProjectFolders,
+        );
+        if (
+          Option.isSome(managedFoldersOpt) &&
+          (yield* managedFoldersOpt.value.isScratchProject(input.projectId))
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Wagent Bot '${callerBotId}' cannot access the Scratch project.`,
+          });
+        }
+        const isDelegatedWorker = scope.wagentBotPolicy?.isDelegatedCodingThread === true;
+        const permitted = isDelegatedWorker
+          ? caller?.projectId === input.projectId && !isWagentBotProjectId(input.projectId)
+          : input.projectId === wagentBotProjectId(callerBotId) ||
+            (!isWagentBotProjectId(input.projectId) &&
+              (scope.wagentBotPolicy?.allowedProjectIds.includes(input.projectId) ?? false));
+        if (!permitted) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: isDelegatedWorker
+              ? `Delegated coding thread of Wagent Bot '${callerBotId}' may read only its assigned project.`
+              : `Wagent Bot '${callerBotId}' may read only its own managed project or configured allowedProjectIds.`,
+          });
+        }
+      }
+      if (callerBotId === undefined && isWagentBotProjectId(input.projectId)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "The project was not found.",
+        });
+      }
       const result = yield* projects.getById(input.projectId).pipe(Effect.mapError(unavailable));
       if (Option.isNone(result))
         return yield* new OrchestratorMcpFailure({

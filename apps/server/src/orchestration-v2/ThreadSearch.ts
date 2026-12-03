@@ -13,6 +13,9 @@ import {
   type OrchestrationV2ThreadShellSnapshot,
   ProjectId,
   ThreadId,
+  WAGENT_BOT_PROJECT_ID_PREFIX,
+  wagentBotLinkOriginSessionId,
+  wagentBotProjectId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
@@ -40,6 +43,7 @@ import {
   nonPlaceholderMessageCondition,
 } from "./messageSearchIndex.ts";
 import { loadOlderSettledThreadsPage } from "./ShellStream.ts";
+import { WagentBotInternalAccess } from "./WagentBotAccess.ts";
 import { withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
 
 // When the user last wrote in the thread aliased `threads`, as the clients
@@ -80,6 +84,8 @@ const SearchRequest = Schema.Struct({
   projectId: Schema.NullOr(ProjectId),
   /** Threads the caller already lists, left out before the hit limit. */
   excludedThreadIds: TokenList,
+  /** When set, restricts search strictly to that Wagent Bot; null excludes all Wagent Bot threads. */
+  wagentBotId: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 const SearchRow = Schema.Struct({
   messageRowid: Schema.Number,
@@ -164,7 +170,7 @@ function accentInsensitiveGlob(token: string): string {
 function buildMessageSearch(
   query: string,
   hasIndex: boolean,
-): Omit<typeof SearchRequest.Type, "projectId" | "excludedThreadIds"> | null {
+): Omit<typeof SearchRequest.Type, "projectId" | "excludedThreadIds" | "wagentBotId"> | null {
   const { long, short } = messageSearchTokens(query);
   if (long.length === 0) return null;
   // Two-character CJK words are too short for trigrams.
@@ -218,9 +224,28 @@ export function buildSearchSnippet(text: string, matchStart: number): string {
 // Both paths narrow ASCII tokens with Latin-1 and Extended-A/B/Additional accent variants.
 // Without FTS5 trigrams, or for two-character CJK words, scan the same eligible messages;
 // accented queries and non-Latin case can still miss: "fermée"/"fermee", "ОШИБКА"/"ошибка".
+const botVisibilityCondition = (
+  sql: SqlClient.SqlClient,
+  wagentBotId: string | null | undefined,
+) =>
+  wagentBotId !== undefined && wagentBotId !== null
+    ? sql`
+        AND json_extract(threads.payload_json, '$.linkOrigin.sessionId') = ${wagentBotLinkOriginSessionId(wagentBotId)}
+      `
+    : sql`
+        AND threads.project_id NOT LIKE ${`${WAGENT_BOT_PROJECT_ID_PREFIX}%`}
+      `;
+
 export const messageHitsQuery = (
   sql: SqlClient.SqlClient,
-  { match, substrings, shortSpellings, projectId, excludedThreadIds }: typeof SearchRequest.Encoded,
+  {
+    match,
+    substrings,
+    shortSpellings,
+    projectId,
+    excludedThreadIds,
+    wagentBotId,
+  }: typeof SearchRequest.Encoded,
 ) => sql`
     WITH eligible AS MATERIALIZED (
       SELECT threads.thread_id, threads.project_id
@@ -235,6 +260,7 @@ export const messageHitsQuery = (
         AND json_extract(threads.payload_json, '$.lineage.relationshipToParent')
           IS NOT 'subagent'
         AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
+        ${botVisibilityCondition(sql, wagentBotId)}
     )
     ${
       match === null
@@ -357,7 +383,10 @@ export class ThreadSearch extends Context.Service<
      * palette ranks them, then message matches for the remaining threads.
      */
     readonly searchThreads: (
-      input: OrchestrationSearchThreadsInput & { readonly projectId?: ProjectId | undefined },
+      input: OrchestrationSearchThreadsInput & {
+        readonly projectId?: ProjectId | undefined;
+        readonly wagentBotId?: string | undefined;
+      },
     ) => Effect.Effect<{ readonly matches: ReadonlyArray<ThreadSearchHit> }, ThreadSearchError>;
     /**
      * The settled threads before `before` that clients omitting older settled threads should
@@ -417,9 +446,12 @@ export const make = Effect.gen(function* () {
   });
 
   const titleCandidates = SqlSchema.findAll({
-    Request: Schema.Struct({ projectId: Schema.NullOr(ProjectId) }),
+    Request: Schema.Struct({
+      projectId: Schema.NullOr(ProjectId),
+      wagentBotId: Schema.NullOr(Schema.String),
+    }),
     Result: TitleCandidateRow,
-    execute: ({ projectId }) => sql`
+    execute: ({ projectId, wagentBotId }) => sql`
       SELECT
         threads.payload_json AS thread,
         projects.title AS "projectTitle",
@@ -433,6 +465,7 @@ export const make = Effect.gen(function* () {
         AND json_extract(threads.payload_json, '$.lineage.relationshipToParent')
           IS NOT 'subagent'
         AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
+        ${botVisibilityCondition(sql, wagentBotId)}
         AND (${projectId} IS NULL OR threads.project_id = ${projectId})
     `,
   });
@@ -464,6 +497,7 @@ export const make = Effect.gen(function* () {
         AND json_extract(threads.payload_json, '$.lineage.relationshipToParent')
           IS NOT 'subagent'
         AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
+        ${botVisibilityCondition(sql, null)}
         AND json_extract(threads.payload_json, '$.settledOverride') = 'settled'
         AND json_extract(threads.payload_json, '$.settledAt') < ${before}
         AND (${projectIds} IS NULL
@@ -487,6 +521,7 @@ export const make = Effect.gen(function* () {
         AND json_extract(threads.payload_json, '$.lineage.relationshipToParent')
           IS NOT 'subagent'
         AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
+        ${botVisibilityCondition(sql, null)}
         AND json_extract(threads.payload_json, '$.settledOverride') = 'settled'
         AND json_extract(threads.payload_json, '$.settledAt') < ${before}
         AND (${projectIds} IS NULL
@@ -515,6 +550,7 @@ export const make = Effect.gen(function* () {
       readonly excludedThreadIds?: ReadonlySet<ThreadId>;
       /** Off for an agent's search, which has no use for the user's picks. */
       readonly picks?: boolean;
+      readonly wagentBotId?: string | null;
     },
   ) {
     // One message per thread: the best word match, then what the user wrote,
@@ -546,6 +582,7 @@ export const make = Effect.gen(function* () {
               ...messageSearch,
               projectId: input.projectId,
               excludedThreadIds: [...(input.excludedThreadIds ?? [])],
+              wagentBotId: input.wagentBotId ?? null,
             });
       }),
     );
@@ -611,17 +648,64 @@ export const make = Effect.gen(function* () {
   });
 
   const search: ThreadSearch["Service"]["search"] = (input) =>
-    searchMessages({ ...input, projectId: null });
+    Effect.flatMap(WagentBotInternalAccess, (botAccess) => {
+      if (botAccess?.isDelegatedCodingThread === true) {
+        return Effect.succeed({ matches: [], truncated: false });
+      }
+      return searchMessages({
+        ...input,
+        projectId: botAccess ? wagentBotProjectId(botAccess.botId) : null,
+        wagentBotId: botAccess?.botId ?? null,
+      });
+    });
 
   const searchThreads: ThreadSearch["Service"]["searchThreads"] = Effect.fn(
     "ThreadSearch.searchThreads",
   )(function* (input) {
+    const botAccess = yield* WagentBotInternalAccess;
+    if (
+      input.wagentBotId !== undefined &&
+      (botAccess === undefined || botAccess.botId !== input.wagentBotId)
+    ) {
+      return { matches: [], truncated: false };
+    }
+    if (botAccess?.isDelegatedCodingThread === true) {
+      return { matches: [], truncated: false };
+    }
+    const effectiveBotId = botAccess?.botId ?? null;
+    let effectiveProjectId = input.projectId ?? null;
+    if (effectiveBotId !== null) {
+      if (input.projectId !== undefined && input.projectId !== null) {
+        const allowed =
+          input.projectId === wagentBotProjectId(effectiveBotId) ||
+          botAccess?.allowedProjectIds?.includes(input.projectId) === true;
+        if (!allowed) {
+          return { matches: [], truncated: false };
+        }
+        effectiveProjectId = input.projectId;
+      } else {
+        effectiveProjectId =
+          (botAccess?.allowedProjectIds?.length ?? 0) > 0
+            ? null
+            : wagentBotProjectId(effectiveBotId);
+      }
+    }
     const limit = input.limit ?? 50;
     const normalizedQuery = foldSearchQuery(input.query);
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     // Agents call this rarely, and a project has hundreds of threads, not
     // millions, so ranking every active thread in memory stays cheap.
-    const candidates = yield* read(titleCandidates({ projectId: input.projectId ?? null }));
+    const rawCandidates = yield* read(
+      titleCandidates({ projectId: effectiveProjectId, wagentBotId: effectiveBotId }),
+    );
+    const candidates =
+      effectiveBotId === null
+        ? rawCandidates
+        : rawCandidates.filter(
+            (row) =>
+              row.thread.projectId === wagentBotProjectId(effectiveBotId) ||
+              botAccess?.allowedProjectIds?.includes(row.thread.projectId) === true,
+          );
     const subjectById = new Map(
       candidates.map((row): [ThreadId, ThreadSearchSubject] => [
         row.thread.id,
@@ -657,9 +741,10 @@ export const make = Effect.gen(function* () {
     const { matches } = yield* searchMessages({
       query: input.query,
       limit: 50,
-      projectId: input.projectId ?? null,
+      projectId: effectiveProjectId,
       excludedThreadIds: shown,
       picks: false,
+      wagentBotId: effectiveBotId,
     });
     const messageHits = matches
       .filter((match) => subjectById.has(match.threadId))

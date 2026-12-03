@@ -26,7 +26,13 @@ import * as Effect from "effect/Effect";
 import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
-import { fencingLinkOrigin } from "./linkOrigin.ts";
+import { assertReadableByLink, fencingLinkOrigin } from "./linkOrigin.ts";
+import {
+  isWagentBotLinkOrigin,
+  isWagentBotProjectId,
+  wagentBotLinkOriginSessionId,
+  wagentBotProjectId,
+} from "@t3tools/contracts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 const delegatedTaskPrefix = "thread:delegated-task:";
@@ -70,6 +76,26 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
   for (const candidate of candidateThreadIds(threadId, scope.environmentId)) {
     const shell = yield* threads.getThreadShell(candidate).pipe(Effect.orElseSucceed(() => null));
     if (shell !== null && shell.deletedAt === null) {
+      if (scope.wagentBotId !== undefined) {
+        if (scope.wagentBotPolicy?.isDelegatedCodingThread === true) {
+          if (shell.id !== scope.thread?.threadId) {
+            continue;
+          }
+        } else {
+          if (shell.linkOrigin?.sessionId !== wagentBotLinkOriginSessionId(scope.wagentBotId)) {
+            continue;
+          }
+          const isOwnProject = shell.projectId === wagentBotProjectId(scope.wagentBotId);
+          const isAllowedProject =
+            !isWagentBotProjectId(shell.projectId) &&
+            (scope.wagentBotPolicy?.allowedProjectIds ?? []).includes(shell.projectId);
+          if (!isOwnProject && !isAllowedProject) {
+            continue;
+          }
+        }
+      } else if (isWagentBotLinkOrigin(shell.linkOrigin)) {
+        continue;
+      }
       suggested = candidate;
       break;
     }
@@ -258,6 +284,7 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
       "The thread was not found.",
     );
   }
+  yield* assertReadableByLink(context, shell);
   const projection = yield* context.threads
     .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
       turnItemTypes: ["user_input_request"],

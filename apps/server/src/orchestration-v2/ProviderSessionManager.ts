@@ -56,6 +56,7 @@ import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
+import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -77,6 +78,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { isWagentBotDelegatedCodingThread, wagentBotIdOfThreadShell } from "./WagentBotAccess.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // Without native resume, a released session comes back as a summary of the thread, so it stays longer.
@@ -639,11 +641,16 @@ export const layerWithOptions = (
                 if (Option.getOrElse(backgroundWait, () => false)) {
                   capabilities.add("background-wait");
                 }
-                const subagent = yield* projectionStore.getThread(threadId).pipe(
-                  Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-                  Effect.orElseSucceed(() => false),
+                const threadIdentityOpt = yield* projectionStore.getThread(threadId).pipe(
+                  Effect.map((thread) => ({
+                    subagent: thread.lineage.relationshipToParent === "subagent",
+                    wagentBotId: wagentBotIdOfThreadShell(thread),
+                    wagentBotIsDelegatedCodingThread: isWagentBotDelegatedCodingThread(thread),
+                  })),
+                  Effect.option,
                 );
                 const existing = yield* mcpSessions.read(threadId);
+                let previousResolved: McpInvocationContext.McpThreadInvocationScope | undefined;
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
                   reserveMcpCredential(threadId, existing.providerSessionId);
@@ -658,6 +665,9 @@ export const layerWithOptions = (
                         ),
                       ),
                     );
+                  if (resolved !== undefined && resolved.thread.threadId === threadId) {
+                    previousResolved = resolved;
+                  }
                   if (
                     resolved !== undefined &&
                     resolved.thread.threadId === threadId &&
@@ -667,20 +677,42 @@ export const layerWithOptions = (
                     // A failed capability read cannot tell that the live credential is wrong.
                     (Option.isNone(backgroundWait) ||
                       resolved.capabilities.has("background-wait") === backgroundWait.value) &&
-                    // A credential issued while the lineage read failed is replaced once it works.
-                    (resolved.thread.subagent === true) === subagent
+                    // A failed identity read must never replace an existing credential with a broader one;
+                    // once the identity read works again, replace any unverified or mismatched credential.
+                    (Option.isNone(threadIdentityOpt) ||
+                      (resolved.thread.lineageUnverified !== true &&
+                        (resolved.thread.subagent === true) === threadIdentityOpt.value.subagent &&
+                        resolved.wagentBotId === threadIdentityOpt.value.wagentBotId &&
+                        (resolved.wagentBotPolicy?.isDelegatedCodingThread === true) ===
+                          threadIdentityOpt.value.wagentBotIsDelegatedCodingThread))
                   ) {
                     return { mcpCredentialId: existing.providerSessionId, issued: false };
                   }
                   dropMcpCredentialReservation(threadId, existing.providerSessionId);
                 }
                 yield* mcpSessionRegistry.revokeThread(threadId);
+                // Fail closed when thread lineage/identity could not be read: issue narrowest subagent
+                // privilege marked `lineageUnverified`, preserving any previously verified Bot stamps.
+                const subagent = Option.isSome(threadIdentityOpt)
+                  ? threadIdentityOpt.value.subagent
+                  : true;
+                const lineageUnverified = Option.isNone(threadIdentityOpt);
+                const wagentBotId = Option.isSome(threadIdentityOpt)
+                  ? threadIdentityOpt.value.wagentBotId
+                  : previousResolved?.wagentBotId;
+                const wagentBotIsDelegatedCodingThread = Option.isSome(threadIdentityOpt)
+                  ? threadIdentityOpt.value.wagentBotIsDelegatedCodingThread
+                  : previousResolved?.wagentBotPolicy?.isDelegatedCodingThread === true;
                 const credential = yield* mcpSessionRegistry.issue({
                   threadId,
                   providerInstanceId,
                   browserToolsAvailable,
                   capabilities,
                   subagent,
+                  ...(lineageUnverified ? { lineageUnverified: true } : {}),
+                  ...(wagentBotId === undefined
+                    ? {}
+                    : { wagentBotId, wagentBotIsDelegatedCodingThread }),
                 });
                 yield* mcpSessions.set({
                   ...credential.config,

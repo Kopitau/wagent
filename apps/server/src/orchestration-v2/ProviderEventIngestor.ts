@@ -17,6 +17,8 @@ import {
   RunId,
   type RuntimeRequestId,
   ThreadId,
+  wagentBotLinkOriginSessionId,
+  wagentBotProjectId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -42,6 +44,11 @@ import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failu
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
+import {
+  WAGENT_BOT_MAX_ACTIVE_THREADS,
+  wagentBotIdOfThreadShell,
+  withWagentBotThreadCreateLock,
+} from "./WagentBotAccess.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
   "ProviderEventNormalizeError",
@@ -479,6 +486,42 @@ export const layer: Layer.Layer<
                     modelSelectionsEqual(existing.modelSelection, offered.modelSelection)))
               )
                 return [];
+              if (existing === null) {
+                let targetBotId = wagentBotIdOfThreadShell(offered);
+                if (targetBotId === undefined && offered.lineage.parentThreadId !== null) {
+                  const parentBoundary = yield* projections.getThreadBoundaryInfo(
+                    offered.lineage.parentThreadId,
+                  );
+                  targetBotId = wagentBotIdOfThreadShell(parentBoundary);
+                }
+                if (targetBotId !== undefined) {
+                  if (
+                    offered.projectId !== wagentBotProjectId(targetBotId) ||
+                    offered.linkOrigin?.sessionId !== wagentBotLinkOriginSessionId(targetBotId)
+                  ) {
+                    return yield* new ProviderEventNormalizeError({
+                      providerSessionId: input.providerSessionId,
+                      threadId: input.threadId,
+                      eventType: input.event.type,
+                      cause: `Wagent Bot '${targetBotId}' native child thread ${offered.id} must inherit its managed Bot project and linkOrigin.`,
+                    });
+                  }
+                  const activeThreads = yield* projections.listActiveThreads(
+                    wagentBotProjectId(targetBotId),
+                  );
+                  const botActiveCount = activeThreads.filter(
+                    (thread) => wagentBotIdOfThreadShell(thread) === targetBotId,
+                  ).length;
+                  if (botActiveCount >= WAGENT_BOT_MAX_ACTIVE_THREADS) {
+                    return yield* new ProviderEventNormalizeError({
+                      providerSessionId: input.providerSessionId,
+                      threadId: input.threadId,
+                      eventType: input.event.type,
+                      cause: `Wagent Bot '${targetBotId}' reached the hard limit of ${WAGENT_BOT_MAX_ACTIVE_THREADS} active threads; refusing native child thread ${offered.id}.`,
+                    });
+                  }
+                }
+              }
               const now = yield* DateTime.now;
               return [
                 yield* makeDomainEvent(input, {
@@ -916,12 +959,40 @@ export const layer: Layer.Layer<
                   });
                 }),
               ),
-              (effect) =>
-                input.event.type === "app_thread.created"
-                  ? threadCommands.withLock(input.event.appThread.id, effect)
-                  : input.event.type === "thread_model_selection.updated"
-                    ? threadCommands.withLock(input.event.threadId, effect)
-                    : effect,
+              (effect) => {
+                if (input.event.type === "app_thread.created") {
+                  const offered = input.event.appThread;
+                  const lockedByThread = threadCommands.withLock(offered.id, effect);
+                  const directBotId = wagentBotIdOfThreadShell(offered);
+                  if (directBotId !== undefined) {
+                    return withWagentBotThreadCreateLock(directBotId, lockedByThread);
+                  }
+                  const parentThreadId = offered.lineage.parentThreadId;
+                  if (parentThreadId !== null) {
+                    return projections.getThreadBoundaryInfo(parentThreadId).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderEventNormalizeError({
+                            providerSessionId: input.providerSessionId,
+                            threadId: input.threadId,
+                            eventType: input.event.type,
+                            cause,
+                          }),
+                      ),
+                      Effect.flatMap((parentBoundary) => {
+                        const parentBotId = wagentBotIdOfThreadShell(parentBoundary);
+                        return parentBotId === undefined
+                          ? lockedByThread
+                          : withWagentBotThreadCreateLock(parentBotId, lockedByThread);
+                      }),
+                    );
+                  }
+                  return lockedByThread;
+                }
+                return input.event.type === "thread_model_selection.updated"
+                  ? threadCommands.withLock(input.event.threadId, effect)
+                  : effect;
+              },
             ),
         ),
     });

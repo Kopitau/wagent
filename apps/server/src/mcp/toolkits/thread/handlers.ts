@@ -6,6 +6,8 @@ import {
   type RunId,
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
+  isWagentBotProjectId,
+  wagentBotProjectId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
@@ -23,6 +25,7 @@ import {
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
+import { wagentBotIdOfThreadShell } from "../../../orchestration-v2/WagentBotAccess.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { ThreadToolkit } from "./tools.ts";
@@ -145,9 +148,46 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     Effect.gen(function* () {
       const { caller } = yield* readCaller();
       const scope = yield* McpInvocationContext.McpInvocationContext;
+      const callerBotId = scope.wagentBotId ?? wagentBotIdOfThreadShell(caller);
+      const allowedBotProjectIds = scope.wagentBotPolicy?.allowedProjectIds ?? [];
+      if (callerBotId !== undefined) {
+        if (scope.wagentBotPolicy?.isDelegatedCodingThread === true) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Delegated coding thread of Wagent Bot '${callerBotId}' cannot search threads.`,
+          });
+        }
+        if (
+          input.projectId !== undefined &&
+          input.projectId !== wagentBotProjectId(callerBotId) &&
+          (isWagentBotProjectId(input.projectId) || !allowedBotProjectIds.includes(input.projectId))
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Wagent Bot '${callerBotId}' may search only threads in its own managed project or configured allowedProjectIds.`,
+          });
+        }
+      }
+      if (callerBotId === undefined && isWagentBotProjectId(input.projectId)) {
+        return {
+          currentThreadId: scope.thread?.threadId ?? null,
+          matches: [],
+        };
+      }
       const threadSearch = yield* ThreadSearch.ThreadSearch;
       const { matches } = yield* threadSearch
-        .searchThreads({ ...input, projectId: input.projectId ?? caller?.projectId })
+        .searchThreads({
+          ...input,
+          projectId:
+            callerBotId !== undefined
+              ? input.projectId !== undefined
+                ? input.projectId
+                : allowedBotProjectIds.length > 0
+                  ? undefined
+                  : wagentBotProjectId(callerBotId)
+              : (input.projectId ?? caller?.projectId),
+          ...(callerBotId !== undefined ? { wagentBotId: callerBotId } : {}),
+        })
         .pipe(Effect.mapError(unavailable));
       return {
         currentThreadId: scope.thread?.threadId ?? null,

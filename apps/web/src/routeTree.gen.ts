@@ -21,6 +21,7 @@ import { Route as WagentWindowIndexRouteImport } from './routes/wagent-window.in
 import { Route as ChatIndexRouteImport } from './routes/_chat.index'
 import { Route as WagentWindowStudyRouteImport } from './routes/wagent-window.study'
 import { Route as WagentWindowIntelRouteImport } from './routes/wagent-window.intel'
+import { Route as WagentWindowBotsRouteImport } from './routes/wagent-window.bots'
 import { Route as ProjectsProjectKeyRouteImport } from './routes/projects.$projectKey'
 import { Route as ChatWorkflowsRouteImport } from './routes/_chat.workflows'
 import { Route as ChatWagentRouteImport } from './routes/_chat.wagent'
@@ -122,6 +123,11 @@ const WagentWindowStudyRoute = WagentWindowStudyRouteImport.update({
 const WagentWindowIntelRoute = WagentWindowIntelRouteImport.update({
   id: '/intel',
   path: '/intel',
+  getParentRoute: () => WagentWindowRoute,
+} as any)
+const WagentWindowBotsRoute = WagentWindowBotsRouteImport.update({
+  id: '/bots',
+  path: '/bots',
   getParentRoute: () => WagentWindowRoute,
 } as any)
 const ProjectsProjectKeyRoute = ProjectsProjectKeyRouteImport.update({
@@ -367,6 +373,7 @@ export interface FileRoutesByFullPath {
   '/wagent': typeof ChatWagentRoute
   '/workflows': typeof ChatWorkflowsRoute
   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+  '/wagent-window/bots': typeof WagentWindowBotsRoute
   '/wagent-window/intel': typeof WagentWindowIntelRoute
   '/wagent-window/study': typeof WagentWindowStudyRoute
   '/wagent-window/': typeof WagentWindowIndexRoute
@@ -420,6 +427,7 @@ export interface FileRoutesByTo {
   '/wagent': typeof ChatWagentRoute
   '/workflows': typeof ChatWorkflowsRoute
   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+  '/wagent-window/bots': typeof WagentWindowBotsRoute
   '/wagent-window/intel': typeof WagentWindowIntelRoute
   '/wagent-window/study': typeof WagentWindowStudyRoute
   '/': typeof ChatIndexRoute
@@ -478,6 +486,7 @@ export interface FileRoutesById {
   '/_chat/wagent': typeof ChatWagentRoute
   '/_chat/workflows': typeof ChatWorkflowsRoute
   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+  '/wagent-window/bots': typeof WagentWindowBotsRoute
   '/wagent-window/intel': typeof WagentWindowIntelRoute
   '/wagent-window/study': typeof WagentWindowStudyRoute
   '/_chat/': typeof ChatIndexRoute
@@ -537,6 +546,7 @@ export interface FileRouteTypes {
     | '/wagent'
     | '/workflows'
     | '/projects/$projectKey'
+    | '/wagent-window/bots'
     | '/wagent-window/intel'
     | '/wagent-window/study'
     | '/wagent-window/'
@@ -590,6 +600,7 @@ export interface FileRouteTypes {
     | '/wagent'
     | '/workflows'
     | '/projects/$projectKey'
+    | '/wagent-window/bots'
     | '/wagent-window/intel'
     | '/wagent-window/study'
     | '/'
@@ -647,6 +658,7 @@ export interface FileRouteTypes {
     | '/_chat/wagent'
     | '/_chat/workflows'
     | '/projects/$projectKey'
+    | '/wagent-window/bots'
     | '/wagent-window/intel'
     | '/wagent-window/study'
     | '/_chat/'
@@ -784,6 +796,13 @@ declare module '@tanstack/react-router' {
       path: '/intel'
       fullPath: '/wagent-window/intel'
       preLoaderRoute: typeof WagentWindowIntelRouteImport
+      parentRoute: typeof WagentWindowRoute
+    }
+    '/wagent-window/bots': {
+      id: '/wagent-window/bots'
+      path: '/bots'
+      fullPath: '/wagent-window/bots'
+      preLoaderRoute: typeof WagentWindowBotsRouteImport
       parentRoute: typeof WagentWindowRoute
     }
     '/projects/$projectKey': {
@@ -1202,6 +1221,7 @@ const ChatRouteChildren: ChatRouteChildren = {
 const ChatRouteWithChildren = ChatRoute._addFileChildren(ChatRouteChildren)
 
 interface WagentWindowRouteChildren {
+  WagentWindowBotsRoute: typeof WagentWindowBotsRoute
   WagentWindowIntelRoute: typeof WagentWindowIntelRoute
   WagentWindowStudyRoute: typeof WagentWindowStudyRoute
   WagentWindowIndexRoute: typeof WagentWindowIndexRoute
@@ -1209,6 +1229,7 @@ interface WagentWindowRouteChildren {
 }
 
 const WagentWindowRouteChildren: WagentWindowRouteChildren = {
+  WagentWindowBotsRoute: WagentWindowBotsRoute,
   WagentWindowIntelRoute: WagentWindowIntelRoute,
   WagentWindowStudyRoute: WagentWindowStudyRoute,
   WagentWindowIndexRoute: WagentWindowIndexRoute,

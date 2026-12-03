@@ -20,6 +20,11 @@ export interface McpCredentialRequest {
   readonly browserToolsAvailable?: boolean;
   readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
   readonly subagent?: boolean;
+  /** True when lineage could not be verified at issuance (fail-closed provisional credential). */
+  readonly lineageUnverified?: boolean;
+  /** Server-authoritative Bot ownership stamped at issuance so identity cannot downgrade on transient read errors. */
+  readonly wagentBotId?: string | undefined;
+  readonly wagentBotIsDelegatedCodingThread?: boolean | undefined;
 }
 
 export interface McpIssuedCredential {
@@ -133,6 +138,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           providerSessionId,
           providerInstanceId: ProviderInstanceId.make(request.providerInstanceId),
           subagent: request.subagent === true,
+          ...(request.lineageUnverified === true ? { lineageUnverified: true } : {}),
         },
         client: undefined,
         capabilities: new Set<McpInvocationContext.McpCapability>([
@@ -143,6 +149,16 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           ...(request.capabilities ?? (browserToolsAvailable ? (["preview"] as const) : [])),
         ]),
         issuedAt: issuedAlive.wallMs,
+        ...(request.wagentBotId === undefined
+          ? {}
+          : {
+              wagentBotId: request.wagentBotId,
+              wagentBotPolicy: {
+                enableBrowser: false,
+                allowedProjectIds: [],
+                isDelegatedCodingThread: request.wagentBotIsDelegatedCodingThread === true,
+              },
+            }),
       };
       yield* SynchronizedRef.update(state, ({ records }) => {
         const next = new Map(records);

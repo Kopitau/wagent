@@ -534,7 +534,12 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const assignmentKey = hostAssignmentKey(input.scope);
       const assigned = assignments.get(assignmentKey);
       const assignedConnection = assigned ? current.clients.get(assigned.clientId) : undefined;
-      const hasLiveAssignment = assignedConnection?.environmentId === input.scope.environmentId;
+      const serverOnlyForBot = input.scope.wagentBotId !== undefined;
+      const isHostPermitted = (host: ClientConnection) =>
+        host.environmentId === input.scope.environmentId &&
+        (!serverOnlyForBot || host.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID);
+      const hasLiveAssignment =
+        assignedConnection !== undefined && isHostPermitted(assignedConnection);
       // Pin interactions to one desktop runtime so cookie/DOM state cannot jump between hosts.
       const ownsTargetTab = (host: ClientConnection, visibleOnly = false) =>
         host.liveTabs.some(
@@ -549,11 +554,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           : hasLiveAssignment
             ? undefined
             : Array.from(current.clients.values())
-                .filter(
-                  (host) =>
-                    host.environmentId === input.scope.environmentId &&
-                    supportsOperation(host, input.operation),
-                )
+                .filter((host) => isHostPermitted(host) && supportsOperation(host, input.operation))
                 .sort(
                   (left, right) =>
                     Number(input.tabId !== undefined && ownsTargetTab(right)) -

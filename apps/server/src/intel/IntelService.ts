@@ -747,12 +747,30 @@ function toContractPortal(portal: IntelPortalRecord): IntelPortal {
   return { ...portal };
 }
 
+export interface IntelBriefDigestInput {
+  readonly category?: IntelCategory | undefined;
+  readonly maxItems?: number | undefined;
+  readonly maxChars?: number | undefined;
+}
+
+export interface IntelBriefDigestResult {
+  readonly briefId: string | null;
+  readonly headline: string | null;
+  readonly createdAt: string | null;
+  readonly itemCount: number;
+  readonly digestText: string;
+}
+
 export class IntelService extends Context.Service<
   IntelService,
   {
     readonly getBootstrap: (
       input: IntelBootstrapInput,
     ) => Effect.Effect<IntelBootstrapResult, LibraryRpcError>;
+    /** Pure read-only bounded digest of the latest stored intel brief (no seeding or network calls). */
+    readonly getLatestBriefDigest: (
+      input?: IntelBriefDigestInput,
+    ) => Effect.Effect<IntelBriefDigestResult, LibraryRpcError>;
     readonly refresh: (
       input: IntelRefreshInput,
       options?: { readonly fetchPortalCandidatesFn?: PortalFetchFn | undefined },
@@ -1214,8 +1232,76 @@ const make = Effect.fn("IntelService.make")(function* () {
     };
   });
 
+  const getLatestBriefDigest: IntelService["Service"]["getLatestBriefDigest"] = Effect.fn(
+    "IntelService.getLatestBriefDigest",
+  )(function* (input) {
+    const maxItems = Math.max(1, Math.min(20, Math.floor(input?.maxItems ?? 8)));
+    const maxChars = Math.max(500, Math.min(14_000, Math.floor(input?.maxChars ?? 12_000)));
+    return yield* library.withDatabase("intelGetLatestBriefDigest", (db) => {
+      const brief = db.getLatestIntelBrief();
+      const rawItems = db.listIntelItems({
+        ...(input?.category ? { category: input.category } : {}),
+        includeDismissed: false,
+        limit: Math.max(maxItems * 2, 24),
+      });
+      const visibleItems = rawItems.filter((item) => !item.filteredOut);
+      const briefItemIdSet = brief ? new Set(brief.itemIds) : null;
+      const orderedItems = briefItemIdSet
+        ? [
+            ...visibleItems.filter((item) => briefItemIdSet.has(item.id)),
+            ...visibleItems.filter((item) => !briefItemIdSet.has(item.id)),
+          ]
+        : visibleItems;
+      const selected = orderedItems.slice(0, maxItems);
+
+      const lines: Array<string> = [];
+      if (brief) {
+        lines.push(`# ${brief.headline}`);
+        lines.push(`Generated: ${brief.generatedAt}`);
+        if (brief.overviewBullets.length > 0) {
+          lines.push("", "Overview:");
+          for (const bullet of brief.overviewBullets.slice(0, 8)) {
+            lines.push(`- ${bullet.trim()}`);
+          }
+        }
+      } else {
+        lines.push("No Timely Intel brief has been generated yet.");
+      }
+
+      if (selected.length > 0) {
+        lines.push("", "Items:");
+        for (let i = 0; i < selected.length; i += 1) {
+          const item = selected[i]!;
+          lines.push(`${i + 1}. [${item.category}] ${item.title}`);
+          if (item.url) {
+            lines.push(`   URL: ${item.url}`);
+          }
+          for (const bullet of item.digestBullets.slice(0, 3)) {
+            lines.push(`   - ${bullet.trim()}`);
+          }
+          if (item.whyItMatters.trim()) {
+            lines.push(`   Why: ${item.whyItMatters.trim()}`);
+          }
+        }
+      }
+
+      let digestText = lines.join("\n").trim();
+      if (digestText.length > maxChars) {
+        digestText = `${digestText.slice(0, Math.max(0, maxChars - 16))}\n...[truncated]`;
+      }
+      return {
+        briefId: brief?.id ?? null,
+        headline: brief?.headline ?? null,
+        createdAt: brief?.generatedAt ?? null,
+        itemCount: selected.length,
+        digestText,
+      } satisfies IntelBriefDigestResult;
+    });
+  });
+
   return IntelService.of({
     getBootstrap,
+    getLatestBriefDigest,
     refresh,
     upsertPortal,
     togglePortal,

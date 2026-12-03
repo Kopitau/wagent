@@ -4,6 +4,7 @@ import * as TerminalManager from "../terminal/Manager.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  isWagentBotProjectId,
   type ChatAttachment,
   type MessageId,
   type ModelSelection,
@@ -25,6 +26,7 @@ import {
   TaskFolderError,
   TextGenerationError,
   ThreadId,
+  wagentBotIdFromLinkOrigin,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -66,6 +68,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { WagentBotInternalAccess } from "./WagentBotAccess.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
@@ -400,8 +403,19 @@ const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded" },
     );
-    // launch() turns a Scratch worktree request into a root launch.
-    if (isScratch) return;
+    // launch() turns a non-Bot Scratch worktree request into a root launch; Bots are forbidden from Scratch.
+    if (isScratch) {
+      const botAccess = yield* WagentBotInternalAccess;
+      if (botAccess !== undefined && !isWagentBotProjectId(input.projectId)) {
+        const scratchProject = Option.getOrUndefined(projectOption);
+        return yield* new ThreadLaunchNotRepositoryError({
+          projectId: input.projectId,
+          projectTitle: scratchProject?.title ?? "No project",
+          workspaceRoot: scratchProject?.workspaceRoot ?? "",
+        });
+      }
+      return;
+    }
     if (Option.isSome(receipt) && receipt.value.status === "accepted") return;
     const project = Option.getOrUndefined(projectOption);
     if (project === undefined) return;
@@ -1219,7 +1233,7 @@ const make = Effect.gen(function* () {
   });
 
   const failPreparedRun = (
-    input: Pick<PreparationInput, "commandId">,
+    input: Pick<PreparationInput, "commandId"> & { readonly projectId?: ProjectId | undefined },
     threadId: ThreadId,
     runId: RunId | null,
     cause: unknown,
@@ -1232,19 +1246,27 @@ const make = Effect.gen(function* () {
         cause,
       });
     }
-    const persistFailure = threads.dispatch({
-      type: "prepared-run.fail",
-      commandId: CommandId.make(`${input.commandId}:fail`),
-      threadId,
-      runId,
-      failure: makeProviderFailure({
-        cause,
-        message: failureDetail(cause),
-        class: "validation_error",
-        retryable: false,
+    const clearBotScopeForPublicProject = <A, E, R>(eff: Effect.Effect<A, E, R>) =>
+      input.projectId !== undefined && isWagentBotProjectId(input.projectId)
+        ? eff
+        : eff.pipe(Effect.provideService(WagentBotInternalAccess, undefined));
+    const persistFailure = clearBotScopeForPublicProject(
+      threads.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make(`${input.commandId}:fail`),
+        threadId,
+        runId,
+        failure: makeProviderFailure({
+          cause,
+          message: failureDetail(cause),
+          class: "validation_error",
+          retryable: false,
+        }),
       }),
-    });
-    const runIsPreparing = threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] }).pipe(
+    );
+    const runIsPreparing = clearBotScopeForPublicProject(
+      threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] }),
+    ).pipe(
       Effect.map((current) =>
         current.runs.some((run) => run.id === runId && run.status === "preparing"),
       ),
@@ -1359,11 +1381,29 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      const botAccess = yield* WagentBotInternalAccess;
+      const requestBotId = wagentBotIdFromLinkOrigin(request.linkOrigin) ?? botAccess?.botId;
+      const isBotCrossProjectRequest =
+        requestBotId !== undefined && !isWagentBotProjectId(request.projectId);
+      const isScratch = yield* managedFolders.isScratchProject(request.projectId);
+      if (isBotCrossProjectRequest && isScratch) {
+        return yield* mapError(
+          request,
+          "resolve-project",
+        )(
+          `Wagent Bot '${requestBotId}' cannot launch cross-project threads in the Scratch project.`,
+        );
+      }
+      if (isBotCrossProjectRequest && request.workspaceStrategy.type !== "worktree") {
+        return yield* mapError(
+          request,
+          "resolve-project",
+        )(`Wagent Bot '${requestBotId}' cross-project launch requires an isolated git worktree.`);
+      }
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
-        request.workspaceStrategy.type === "worktree" &&
-        (yield* managedFolders.isScratchProject(request.projectId))
+        request.workspaceStrategy.type === "worktree" && isScratch
           ? { ...request, workspaceStrategy: { type: "root" } }
           : request;
       yield* ProjectCloneTracker.rejectCommandsDuringClone(cloneTracker, {

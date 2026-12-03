@@ -386,6 +386,7 @@ const resumeSkipsUnknownTypes = (scope: "thread" | "shell") =>
     const items = yield* subscription.pipe(
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         ensureLegacyTranscript: () => Effect.void,
+        getThreadShell: () => Effect.succeed(null),
         getShellSnapshot: () => Effect.die("shell resume must not load a full snapshot"),
         listActiveSubagentThreadIds: () => Effect.succeed([]),
         streamStoredEventsFrom: (
@@ -472,6 +473,7 @@ it.effect("coalesces streaming replay before synchronization and the live tail",
       Effect.flatMap(Stream.runCollect),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         ensureLegacyTranscript: () => Effect.void,
+        getThreadShell: () => Effect.succeed(null),
         streamStoredEventsFrom: () =>
           Stream.unwrap(
             insert(4, "Next", false).pipe(
@@ -697,6 +699,7 @@ it.effect("shares each live event item across subscribers and dedupes bodies per
         Effect.map((items) => Array.from(items)),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
+          getThreadShell: () => Effect.succeed(null),
           streamStoredEventsFrom: () => Stream.fromIterable(live),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
       );
@@ -2150,6 +2153,7 @@ it.effect.each([
       const exit = yield* subscription.pipe(
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
+          getThreadShell: () => Effect.succeed(null),
           getThreadSnapshot: () => Effect.die("snapshot"),
           listActiveShellIndex: () => Effect.die("snapshot"),
           readShellSnapshot: () => Effect.die("snapshot"),
@@ -2219,6 +2223,7 @@ it.effect("thread resume replays a deleted thread's deletion and nothing recorde
       Effect.flatMap(Stream.runCollect),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         ensureLegacyTranscript: () => Effect.void,
+        getThreadShell: () => Effect.succeed(null),
         streamStoredEventsFrom: () => Stream.empty,
       } as unknown as ThreadManagement.ThreadManagementService["Service"]),
     );
@@ -2276,6 +2281,7 @@ it.effect.each(["thread", "shell"] as const)(
         Effect.provideService(Statement.CurrentTransformer, gateReplayRead),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
+          getThreadShell: () => Effect.succeed(null),
           getThreadSnapshot: () => Effect.die("snapshot"),
           listActiveShellIndex: () => Effect.die("snapshot"),
           readShellSnapshot: () => Effect.die("snapshot"),
@@ -2396,6 +2402,7 @@ it.effect.each([
       const exit = yield* subscription.pipe(
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
+          getThreadShell: () => Effect.succeed(null),
           getThreadSnapshot: () => Effect.die("snapshot"),
           listActiveShellIndex: () => Effect.die("snapshot"),
           readShellSnapshot: () => Effect.die("snapshot"),
@@ -2996,4 +3003,249 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
     );
     assert.deepEqual(calls, []);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.effect("isolates hidden Wagent Bot threads in WS thread and batched shell subscriptions", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-10-27T00:00:00.000Z";
+    const insert = (streamId: string, version: number) =>
+      sql<{ sequence: number }>`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          ${`bot-iso:${streamId}:${version}`}, 'thread', ${streamId}, ${version},
+          'provider-session.detached', ${now}, 'server',
+          ${JSON.stringify({ providerSessionId: "session:bot-iso", detachedAt: now })}, '{}', 2
+        ) RETURNING sequence
+      `.pipe(Effect.map(([row]) => row!.sequence));
+
+    const botThreadId = ThreadId.make("thread:wagent-bot-hidden");
+    const userThreadId = ThreadId.make("thread:user-visible");
+    const after = yield* insert("thread:before", 0);
+    const userSeq = yield* insert(userThreadId, 0);
+    yield* insert(botThreadId, 0);
+
+    const botShell = {
+      id: botThreadId,
+      projectId: ProjectId.make("wagent-bot:alpha"),
+      linkOrigin: {
+        sessionId: "wagent-bot:alpha",
+        label: "Wagent Bot (alpha)",
+        access: "approval-required",
+      },
+      archivedAt: null,
+    } as unknown as OrchestrationV2ThreadShell;
+    const userShell = {
+      id: userThreadId,
+      projectId: ProjectId.make("project:normal"),
+      archivedAt: null,
+    } as unknown as OrchestrationV2ThreadShell;
+
+    // 1. Direct thread subscription rejects hidden Bot thread before replay
+    const threadSubError = yield* subscribeOrchestrationV2Thread({
+      threadId: botThreadId,
+      afterSequence: 0,
+    }).pipe(
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        ensureLegacyTranscript: () => Effect.die("must not hydrate hidden bot thread"),
+        getThreadShell: (id: ThreadId) => Effect.succeed(id === botThreadId ? botShell : userShell),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.flip,
+    );
+    assert.equal(threadSubError._tag, "OrchestrationV2GetThreadProjectionError");
+
+    // 2. Batched shell stream drops hidden Bot thread cleanly (neither thread.updated nor spurious thread.removed)
+    const batchReads: Array<ReadonlyArray<string> | undefined> = [];
+    const shellItems = yield* subscribeOrchestrationV2Shell({
+      afterSequence: after,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap((stream) =>
+        stream.pipe(
+          Stream.takeUntil((item) => item.kind === "synchronized"),
+          Stream.runCollect,
+        ),
+      ),
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        listActiveSubagentThreadIds: () => Effect.succeed([]),
+        getShellSnapshot: (options?: { readonly threadIds?: ReadonlyArray<string> }) =>
+          Effect.sync(() => {
+            batchReads.push(options?.threadIds);
+            return {
+              schemaVersion: 1,
+              snapshotSequence: Number.MAX_SAFE_INTEGER,
+              threads: [userShell, botShell],
+              archivedThreads: [],
+            };
+          }),
+        getThreadShell: () => Effect.die("must not scalar-read after batch"),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.provideService(ProjectStore.ProjectStoreV2, {
+        listShells: () => Effect.succeed([]),
+      } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+      Effect.provideService(
+        ProjectService.ProjectService,
+        {} as unknown as ProjectService.ProjectService["Service"],
+      ),
+      Effect.provideServiceEffect(
+        ProjectEnrichment.ProjectEnrichmentService,
+        PubSub.unbounded().pipe(
+          Effect.map(
+            (changes) =>
+              ({
+                subscribeChanges: PubSub.subscribe(changes),
+              }) as unknown as ProjectEnrichment.ProjectEnrichmentService["Service"],
+          ),
+        ),
+      ),
+    );
+    const visible = Array.from(shellItems).filter(
+      (item) => item.kind === "thread.updated" || item.kind === "thread.removed",
+    );
+    assert.deepEqual(
+      visible.map((item) =>
+        item.kind === "thread.updated"
+          ? [item.kind, item.sequence, item.thread.id]
+          : [item.kind, item.sequence, item.threadId],
+      ),
+      [["thread.updated", userSeq, userThreadId]],
+    );
+    assert.deepEqual(batchReads, [[userThreadId, botThreadId]]);
+
+    // 3. Deleted Bot thread (getThreadShell === null, getThreadBoundaryInfo has deletedAt) is STILL blocked:
+    //    - subscribeOrchestrationV2Thread rejects it
+    //    - shell replay starting strictly AFTER thread.created suppresses both thread.deleted and non-payload events (ZERO thread.removed)
+    const deletedBotThreadId = ThreadId.make("thread:wagent-bot-deleted");
+    const deletedBotBoundary = {
+      projectId: ProjectId.make("wagent-bot:alpha"),
+      linkOrigin: { sessionId: "wagent-bot:alpha" },
+      deletedAt: now,
+    };
+    const deletedThreadSubErr = yield* subscribeOrchestrationV2Thread({
+      threadId: deletedBotThreadId,
+      afterSequence: 0,
+    }).pipe(
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        ensureLegacyTranscript: () => Effect.die("must not hydrate deleted bot thread"),
+        getThreadShell: () => Effect.succeed(null),
+        getThreadBoundaryInfo: (id: ThreadId) =>
+          Effect.succeed(id === deletedBotThreadId ? deletedBotBoundary : null),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.flip,
+    );
+    assert.equal(deletedThreadSubErr._tag, "OrchestrationV2GetThreadProjectionError");
+
+    const botAppThreadBase = {
+      id: deletedBotThreadId,
+      projectId: "wagent-bot:alpha",
+      title: "Hidden Bot Thread",
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      linkOrigin: {
+        sessionId: "wagent-bot:alpha",
+        label: "Wagent Bot (alpha)",
+        access: "approval-required",
+      },
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: deletedBotThreadId,
+      },
+      forkedFrom: null,
+      createdBy: "user",
+      creationSource: "server",
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+      deletedAt: null,
+    };
+    const createBotSeq = yield* sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        'bot-iso:deleted-create', 'thread', ${deletedBotThreadId}, 0,
+        'thread.created', ${now}, 'server',
+        ${JSON.stringify(botAppThreadBase)}, '{}', 2
+      ) RETURNING sequence
+    `.pipe(Effect.map(([row]) => row!.sequence));
+    yield* sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        'bot-iso:deleted-del', 'thread', ${deletedBotThreadId}, 1,
+        'thread.deleted', ${now}, 'server',
+        ${JSON.stringify({ ...botAppThreadBase, deletedAt: now })}, '{}', 2
+      ) RETURNING sequence
+    `;
+    // Also append a non-payload event after deletion on the same deleted Bot thread
+    yield* insert(deletedBotThreadId, 2);
+    const userSeqAfterDelete = yield* insert(userThreadId, 1);
+
+    // Brand-new subscriber starting strictly AFTER thread.created (hiddenBotThreadIds starts empty!)
+    const postCreateShellItems = yield* subscribeOrchestrationV2Shell({
+      afterSequence: createBotSeq,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap((stream) =>
+        stream.pipe(
+          Stream.takeUntil((item) => item.kind === "synchronized"),
+          Stream.runCollect,
+        ),
+      ),
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        listActiveSubagentThreadIds: () => Effect.succeed([]),
+        getShellSnapshot: () =>
+          Effect.succeed({
+            schemaVersion: 1,
+            snapshotSequence: Number.MAX_SAFE_INTEGER,
+            threads: [userShell],
+            archivedThreads: [],
+          }),
+        getThreadShell: (id: ThreadId) => Effect.succeed(id === userThreadId ? userShell : null),
+        getThreadBoundaryInfo: (id: ThreadId) =>
+          Effect.succeed(id === deletedBotThreadId ? deletedBotBoundary : null),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.provideService(ProjectStore.ProjectStoreV2, {
+        listShells: () => Effect.succeed([]),
+      } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+      Effect.provideService(
+        ProjectService.ProjectService,
+        {} as unknown as ProjectService.ProjectService["Service"],
+      ),
+      Effect.provideServiceEffect(
+        ProjectEnrichment.ProjectEnrichmentService,
+        PubSub.unbounded().pipe(
+          Effect.map(
+            (changes) =>
+              ({
+                subscribeChanges: PubSub.subscribe(changes),
+              }) as unknown as ProjectEnrichment.ProjectEnrichmentService["Service"],
+          ),
+        ),
+      ),
+    );
+    const visibleAfterDelete = Array.from(postCreateShellItems).filter(
+      (item) => item.kind === "thread.updated" || item.kind === "thread.removed",
+    );
+    assert.deepEqual(
+      visibleAfterDelete.map((item) =>
+        item.kind === "thread.updated"
+          ? [item.kind, item.sequence, item.thread.id]
+          : [item.kind, item.sequence, item.threadId],
+      ),
+      [["thread.updated", userSeqAfterDelete, userThreadId]],
+    );
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );

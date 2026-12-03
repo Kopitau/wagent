@@ -109,6 +109,22 @@ export default mergeConfig(
             };
           },
         },
+        {
+          // Guard @larksuiteoapi/node-sdk's __dirname lookup inside ESM bundles.
+          name: "t3code:feishu-sdk-dirname-guard",
+          transform(code, id) {
+            if (!id.includes("@larksuiteoapi") || !code.includes("resolve(__dirname,")) {
+              return null;
+            }
+            return {
+              code: code.replaceAll(
+                "resolve(__dirname,",
+                'resolve(typeof __dirname === "string" ? __dirname : "",',
+              ),
+              map: null,
+            };
+          },
+        },
       ],
       // SEA embeds one entry; expose the workers as hidden subcommands.
       entry: packBootstrap

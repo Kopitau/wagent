@@ -15,6 +15,7 @@ import {
   isListedThreadLineage,
   isLiveSubagentShell,
   isOlderSettledThreadShell,
+  isWagentBotProjectId,
   OrchestrationProjectShell as ProjectShellSchema,
   OrchestrationV2ThreadShell as ThreadShellSchema,
 } from "@t3tools/contracts";
@@ -37,6 +38,7 @@ import * as Stream from "effect/Stream";
 import type * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import { bufferLatestLiveStream } from "./LiveStreamBudget.ts";
 import type { ActiveShellIndexEntry } from "./ProjectionStore.ts";
+import { isHiddenWagentBotProject, isHiddenWagentBotThread } from "./WagentBotAccess.ts";
 
 type ShellDelta = Extract<OrchestrationV2ShellStreamItem, { readonly sequence: number }>;
 
@@ -171,8 +173,8 @@ function buildActiveShellSnapshot(input: {
   return {
     schemaVersion: input.threads.schemaVersion,
     snapshotSequence: input.snapshotSequence,
-    projects: input.projects,
-    threads: input.threads.threads,
+    projects: input.projects.filter((project) => !isHiddenWagentBotProject(project)),
+    threads: input.threads.threads.filter((thread) => !isHiddenWagentBotThread(thread)),
     archivedThreads: [],
   };
 }
@@ -199,11 +201,12 @@ interface ShellTrimFacts {
 const NEWEST_SETTLED_KEPT = 25;
 
 function shellTrimFacts(rows: ReadonlyArray<ShellTrimRow>): ShellTrimFacts {
+  const visibleRows = rows.filter((row) => !isWagentBotProjectId(row.projectId));
   const subagentParentIds = new Set<string>();
   const subagentThreadIds = new Set<string>();
   const remoteTaskParentIds = new Set<string>();
   const settledTimes: Array<number> = [];
-  for (const row of rows) {
+  for (const row of visibleRows) {
     if (row.hasRemoteTasks === true) remoteTaskParentIds.add(row.id);
     if (row.lineage.relationshipToParent === "subagent") {
       subagentThreadIds.add(row.id);
@@ -221,7 +224,7 @@ function shellTrimFacts(rows: ReadonlyArray<ShellTrimRow>): ShellTrimFacts {
   const olderSettledBeforeMs = settledTimes[NEWEST_SETTLED_KEPT - 1] ?? settledTimes.at(-1);
   const counts = new Map<ProjectId, number>();
   if (olderSettledBeforeMs !== undefined) {
-    for (const row of rows) {
+    for (const row of visibleRows) {
       if (isOlderSettledThreadShell(row, olderSettledBeforeMs)) {
         counts.set(row.projectId, (counts.get(row.projectId) ?? 0) + 1);
       }
@@ -373,8 +376,9 @@ function shellSubscriberThreadIds(
   index: ReadonlyArray<ActiveShellIndexEntry>,
   options: ShellSubscriberOptions,
 ): ReadonlyArray<ThreadId> {
-  const facts = shellTrimFacts(index);
-  const subagents = index.filter(
+  const visibleIndex = index.filter((entry) => !isWagentBotProjectId(entry.projectId));
+  const facts = shellTrimFacts(visibleIndex);
+  const subagents = visibleIndex.filter(
     (entry) =>
       entry.lineage.relationshipToParent === "subagent" &&
       (!options.omitIdleSubagents ||
@@ -384,11 +388,11 @@ function shellSubscriberThreadIds(
   );
   const ancestorIds = hiddenChildAncestorIds([
     ...subagents,
-    ...index.filter((entry) => entry.lineage.sideChat === true),
+    ...visibleIndex.filter((entry) => entry.lineage.sideChat === true),
   ]);
   const keptSubagentIds = new Set(subagents.map((entry) => entry.id));
   const beforeMs = facts.olderSettledBeforeMs;
-  return index.flatMap((entry) =>
+  return visibleIndex.flatMap((entry) =>
     entry.lineage.relationshipToParent === "subagent"
       ? keptSubagentIds.has(entry.id)
         ? [entry.id]
@@ -475,9 +479,16 @@ export const loadShellSnapshotParts = Effect.fn("ShellStream.loadShellSnapshotPa
       }),
     )
     .pipe(NodeSqliteClient.readOnly);
+  const decodedThreads = yield* read.decodeThreads;
   return {
-    projects: read.projects,
-    threads: yield* read.decodeThreads,
+    projects: read.projects.filter((project) => !isHiddenWagentBotProject(project)),
+    threads: {
+      ...decodedThreads,
+      threads: decodedThreads.threads.filter((thread) => !isHiddenWagentBotThread(thread)),
+      archivedThreads: decodedThreads.archivedThreads.filter(
+        (thread) => !isHiddenWagentBotThread(thread),
+      ),
+    },
     snapshotSequence: read.snapshotSequence,
   };
 });
@@ -511,12 +522,13 @@ export const loadOlderSettledThreadsPage = Effect.fn("ShellStream.loadOlderSettl
         }),
       )
       .pipe(NodeSqliteClient.readOnly);
-    const threads = read.decodeThreads === null ? [] : (yield* read.decodeThreads).threads;
+    const rawThreads = read.decodeThreads === null ? [] : (yield* read.decodeThreads).threads;
+    const threads = rawThreads.filter((thread) => !isHiddenWagentBotThread(thread));
     const order = new Map(read.listed.threadIds.map((threadId, index) => [threadId, index]));
     return {
       snapshotSequence: read.snapshotSequence,
       threads: threads.toSorted((left, right) => order.get(left.id)! - order.get(right.id)!),
-      counts: read.listed.counts,
+      counts: read.listed.counts.filter((entry) => !isWagentBotProjectId(entry.projectId)),
     };
   },
 );
@@ -528,21 +540,44 @@ export type ShellApplicationEvent =
     >
   | {
       readonly sequence: number;
-      readonly event: Pick<OrchestrationV2StoredEvent["event"], "threadId">;
+      readonly event: Pick<OrchestrationV2StoredEvent["event"], "threadId"> & {
+        readonly isHiddenBot?: boolean | undefined;
+      };
     };
+
+function isHiddenBotEventPayload(event: OrchestrationV2StoredEvent["event"]): boolean {
+  const payload = event.payload as
+    | {
+        readonly projectId?: string | null | undefined;
+        readonly linkOrigin?: { readonly sessionId: string } | null | undefined;
+      }
+    | null
+    | undefined;
+  return payload !== null && payload !== undefined && isHiddenWagentBotThread(payload);
+}
 
 /** Focused subagents receive these updates through their thread subscription. */
 export function shouldPublishShellApplicationEvent(
   stored: ApplicationStoredEvent,
   subagentThreadIds: Set<string>,
+  hiddenBotThreadIds?: Set<string>,
 ): boolean {
-  if ("aggregateKind" in stored) return true;
+  if ("aggregateKind" in stored) {
+    return !isWagentBotProjectId(stored.aggregateId);
+  }
   const { event } = stored;
+  if (isHiddenBotEventPayload(event)) {
+    hiddenBotThreadIds?.add(event.threadId);
+    return false;
+  }
   if (event.type === "thread.created") {
     if (event.payload.lineage.relationshipToParent === "subagent") {
       subagentThreadIds.add(event.threadId);
     }
     return true;
+  }
+  if (hiddenBotThreadIds?.has(event.threadId)) {
+    return false;
   }
   if (event.type === "thread.deleted") {
     // Replay and the live tail overlap; keep known IDs so late events stay filtered.
@@ -560,16 +595,37 @@ export function shouldPublishShellApplicationEvent(
   );
 }
 
+/** Filters hidden managed Bot projects and Bot threads out of projected shell stream items. */
+export function isVisibleShellStreamItem(item: OrchestrationV2ShellStreamItem): boolean {
+  switch (item.kind) {
+    case "project.updated":
+      return !isHiddenWagentBotProject(item.project);
+    case "project.removed":
+      return !isWagentBotProjectId(item.projectId);
+    case "thread.updated":
+      return !isHiddenWagentBotThread(item.thread);
+    default:
+      return true;
+  }
+}
+
 /** Shell updates refetch an aggregate; drop transcript bodies before retaining an event. */
 export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellApplicationEvent {
-  return "aggregateKind" in stored
-    ? {
-        aggregateKind: stored.aggregateKind,
-        aggregateId: stored.aggregateId,
-        type: stored.type,
-        sequence: stored.sequence,
-      }
-    : { sequence: stored.sequence, event: { threadId: stored.event.threadId } };
+  if ("aggregateKind" in stored) {
+    return {
+      aggregateKind: stored.aggregateKind,
+      aggregateId: stored.aggregateId,
+      type: stored.type,
+      sequence: stored.sequence,
+    };
+  }
+  const hiddenBot = isHiddenBotEventPayload(stored.event);
+  return {
+    sequence: stored.sequence,
+    event: hiddenBot
+      ? { threadId: stored.event.threadId, isHiddenBot: true }
+      : { threadId: stored.event.threadId },
+  };
 }
 
 export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(

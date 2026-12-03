@@ -5,6 +5,7 @@ import {
   WagentExportFile,
   WagentPendingApproval,
   WagentRunRecord,
+  WagentSafeEntityId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Tool from "effect/ai/Tool";
@@ -44,6 +45,11 @@ const WagentDispatchTool = Tool.make("wagent_dispatch", {
     prompt: TrimmedNonEmptyString.check(Schema.isMaxLength(32_000)).annotate({
       description: "Task instruction for Wagent to execute.",
     }),
+    botId: Schema.optional(
+      WagentSafeEntityId.annotate({
+        description: "Optional target bot ID (default 'default'); requires allowMcpDispatch.",
+      }),
+    ),
     awaitCompletion: Schema.optional(
       Schema.Boolean.annotate({
         description:

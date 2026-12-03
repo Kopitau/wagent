@@ -1136,10 +1136,16 @@ it.effect(
             | typeof WS_METHODS.wagentStatus
             | typeof WS_METHODS.wagentSend
             | typeof WS_METHODS.wagentUpdateConfig
+            | typeof WS_METHODS.wagentBotsQuery
+            | typeof WS_METHODS.wagentBotsMutate
+            | typeof WS_METHODS.wagentAnswerInteraction
           > =>
             tag !== WS_METHODS.wagentStatus &&
             tag !== WS_METHODS.wagentSend &&
-            tag !== WS_METHODS.wagentUpdateConfig,
+            tag !== WS_METHODS.wagentUpdateConfig &&
+            tag !== WS_METHODS.wagentBotsQuery &&
+            tag !== WS_METHODS.wagentBotsMutate &&
+            tag !== WS_METHODS.wagentAnswerInteraction,
         ),
       );
 
@@ -1195,15 +1201,78 @@ it.effect(
             return { status: sampleStatus };
           }),
         ),
+        group.toLayerHandler(WS_METHODS.wagentBotsQuery, () =>
+          Effect.succeed({
+            action: "listChannels" as const,
+            revision: 0,
+            hostEnvironmentId: "local",
+            ownerIdentities: [],
+            channels: [],
+          }),
+        ),
+        group.toLayerHandler(WS_METHODS.wagentBotsMutate, () =>
+          Effect.succeed({
+            action: "deleteChannel" as const,
+            revision: 1,
+            channelId: "telegram-default",
+          }),
+        ),
+        group.toLayerHandler(WS_METHODS.wagentAnswerInteraction, (input) =>
+          Effect.succeed({
+            interaction: {
+              id: input.interactionId,
+              shortCode: "AB12",
+              botId: "default",
+              sessionKey: "bot:default:main",
+              runId: "run-1",
+              question: "Proceed?",
+              options: [],
+              createdAt: "2026-01-01T00:00:00.000Z",
+              expiresAt: "2026-01-01T00:05:00.000Z",
+              status: "answered" as const,
+              answer: input.answer,
+              answeredBy: "ui" as const,
+              answeredAt: "2026-01-01T00:01:00.000Z",
+            },
+          }),
+        ),
       );
 
       const reader = yield* RpcTest.makeClient(group).pipe(
         Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationReadScope]))),
       );
       expect((yield* reader[WS_METHODS.wagentStatus]()).sessionId).toBe("session-1");
+      expect((yield* reader[WS_METHODS.wagentBotsQuery]({ action: "listChannels" })).action).toBe(
+        "listChannels",
+      );
       expect(
         yield* reader[WS_METHODS.wagentSend]({ prompt: "blocked" }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthOrchestrationOperateScope });
+      expect(
+        yield* reader[WS_METHODS.wagentAnswerInteraction]({
+          interactionId: "int-1",
+          answer: "yes",
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthOrchestrationOperateScope });
+      expect(
+        yield* reader[WS_METHODS.wagentBotsMutate]({
+          action: "deleteChannel",
+          expectedRevision: 0,
+          channelId: "telegram-default",
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+
+      const operator = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationOperateScope])),
+        ),
+      );
+      expect(
+        (yield* operator[WS_METHODS.wagentAnswerInteraction]({
+          interactionId: "int-1",
+          answer: "yes",
+        })).interaction.status,
+      ).toBe("answered");
 
       const settingsOnly = yield* RpcTest.makeClient(group).pipe(
         Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthSettingsWriteScope]))),
@@ -1213,6 +1282,13 @@ it.effect(
           Effect.flip,
         ),
       ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
+      expect(
+        yield* settingsOnly[WS_METHODS.wagentBotsMutate]({
+          action: "deleteChannel",
+          expectedRevision: 0,
+          channelId: "telegram-default",
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
 
       const providersOnly = yield* RpcTest.makeClient(group).pipe(
         Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthProvidersManageScope]))),
@@ -1221,6 +1297,13 @@ it.effect(
         yield* providersOnly[WS_METHODS.wagentUpdateConfig]({ telegramEnabled: true }).pipe(
           Effect.flip,
         ),
+      ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      expect(
+        yield* providersOnly[WS_METHODS.wagentBotsMutate]({
+          action: "deleteChannel",
+          expectedRevision: 0,
+          channelId: "telegram-default",
+        }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
       expect(configUpdates).toBe(0);
 
@@ -1235,6 +1318,12 @@ it.effect(
       const updated = yield* dualAdmin[WS_METHODS.wagentUpdateConfig]({ telegramEnabled: true });
       expect(updated.status.sessionId).toBe("session-1");
       expect(configUpdates).toBe(1);
+      const mutated = yield* dualAdmin[WS_METHODS.wagentBotsMutate]({
+        action: "deleteChannel",
+        expectedRevision: 0,
+        channelId: "telegram-default",
+      });
+      expect(mutated.action).toBe("deleteChannel");
     }).pipe(Effect.scoped),
 );
 

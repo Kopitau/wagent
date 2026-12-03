@@ -970,3 +970,21 @@ it("matches loopback redirects on everything but the port, and https redirects e
   expect(matches("https://bot.example/cb", "https://bot.example/cb?x=1")).toBe(false);
   expect(matches("https://bot.example/cb", "https://evil.example/cb")).toBe(false);
 });
+
+it.effect("rejects reserved wagent-bot: prefix on MCP peer-link client registration", () =>
+  withRoutes((handler) =>
+    Effect.gen(function* () {
+      const rejected = yield* handler(
+        postJson("/oauth/mcp/register", {
+          client_name: "wagent-bot:spoofed-peer",
+          software_id: MCP_PEER_LINK_SOFTWARE_ID,
+          redirect_uris: [REDIRECT],
+        }),
+      );
+      expect(rejected.status).toBe(400);
+      const body = yield* json<{ error?: string; error_description?: string }>(rejected);
+      expect(body.error).toBe("invalid_client_metadata");
+      expect(body.error_description).toContain("wagent-bot:");
+    }),
+  ),
+);

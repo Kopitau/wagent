@@ -63,6 +63,8 @@ import {
   type ServerProviderModel,
   ThreadId,
   isOrchestrationV2WorkActive,
+  isWagentBotProjectId,
+  wagentBotProjectId,
   latestProviderTurnForAttempt,
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
@@ -138,6 +140,8 @@ import {
   taskPrompt,
 } from "./delegatedTaskModes.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
+import { assertReadableByLink } from "./linkOrigin.ts";
+import { wagentBotIdOfThreadShell } from "../orchestration-v2/WagentBotAccess.ts";
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -1492,6 +1496,10 @@ const make = Effect.gen(function* () {
       caller.parent !== undefined && threadId === caller.parent.thread.id
         ? caller.parent
         : yield* loadTargetThread(scope, threadId);
+    yield* assertReadableByLink(
+      { scope, caller: caller.parent?.thread },
+      { id: target.thread.id, linkOrigin: target.thread.linkOrigin },
+    );
     return { ...caller, target } as const;
   });
 
@@ -1579,6 +1587,7 @@ const make = Effect.gen(function* () {
         `Thread ${threadId} is no longer available.`,
       );
     }
+    yield* assertReadableByLink({ scope, caller: parent?.thread }, shell);
     const input = { projectId: shell.projectId, threadId };
     // Acknowledging a caller's child-task result matches it against every run and transfer.
     if (
@@ -2903,6 +2912,12 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
+        if (callerScope.wagentBotId !== undefined) {
+          return yield* failure(
+            "capability_denied",
+            `Wagent Bot '${callerScope.wagentBotId}' cannot delegate tasks to linked remote environments.`,
+          );
+        }
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -2915,6 +2930,19 @@ const make = Effect.gen(function* () {
           : readTask(scope, taskId, false, true);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+      const callerBotId = callerScope.wagentBotId ?? wagentBotIdOfThreadShell(parent.thread);
+      if (callerBotId !== undefined) {
+        const expectedProjectId = wagentBotProjectId(callerBotId);
+        if (
+          parent.thread.projectId !== expectedProjectId ||
+          (input.target?.projectId !== undefined && input.target.projectId !== expectedProjectId)
+        ) {
+          return yield* failure(
+            "capability_denied",
+            `Wagent Bot '${callerBotId}' may only delegate tasks inside its own managed Bot project (${expectedProjectId}).`,
+          );
+        }
+      }
       if (
         input.target?.projectId !== undefined &&
         input.target.projectId !== parent.thread.projectId
@@ -3493,14 +3521,44 @@ const make = Effect.gen(function* () {
     ),
     listThreads: Effect.fn("OrchestratorMcpService.listThreads")(function* (scope, input) {
       const { parent } = yield* loadCaller(scope, []);
-      const projectId = input.allProjects
-        ? null
-        : yield* resolveProjectTarget(
-            parent,
-            input.projectId,
-            "Pass projectId, or allProjects: true for every project. This MCP client is not running inside a T3 thread.",
+      const callerBotId = scope.wagentBotId ?? wagentBotIdOfThreadShell(parent?.thread);
+      const allowedBotProjectIds = scope.wagentBotPolicy?.allowedProjectIds ?? [];
+      if (callerBotId !== undefined) {
+        if (scope.wagentBotPolicy?.isDelegatedCodingThread === true) {
+          return yield* failure(
+            "capability_denied",
+            `Delegated coding thread of Wagent Bot '${callerBotId}' cannot list threads.`,
           );
-      if (!input.allProjects && input.projectId !== undefined) {
+        }
+        if (
+          input.projectId !== undefined &&
+          input.projectId !== wagentBotProjectId(callerBotId) &&
+          (isWagentBotProjectId(input.projectId) || !allowedBotProjectIds.includes(input.projectId))
+        ) {
+          return yield* failure(
+            "capability_denied",
+            `Wagent Bot '${callerBotId}' may list only threads in its own managed project or configured allowedProjectIds.`,
+          );
+        }
+      }
+      if (callerBotId === undefined && isWagentBotProjectId(input.projectId)) {
+        return yield* failure("invalid_request", "The project was not found.");
+      }
+      const projectId =
+        callerBotId !== undefined
+          ? input.projectId !== undefined
+            ? input.projectId
+            : input.allProjects || allowedBotProjectIds.length > 0
+              ? null
+              : wagentBotProjectId(callerBotId)
+          : input.allProjects
+            ? null
+            : yield* resolveProjectTarget(
+                parent,
+                input.projectId,
+                "Pass projectId, or allProjects: true for every project. This MCP client is not running inside a T3 thread.",
+              );
+      if (callerBotId === undefined && !input.allProjects && input.projectId !== undefined) {
         yield* requireProject(input.projectId);
       }
       const listFailure = (error: unknown) =>
@@ -3509,6 +3567,7 @@ const make = Effect.gen(function* () {
         .listProjectThreads({
           projectId: projectId ?? undefined,
           includeSubagents: input.includeSubagents !== false,
+          ...(callerBotId !== undefined ? { wagentBotId: callerBotId } : {}),
         })
         .pipe(Effect.mapError(listFailure));
       const nowMs = yield* Clock.currentTimeMillis;

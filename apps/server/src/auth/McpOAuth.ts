@@ -14,6 +14,8 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   MCP_PEER_LINK_SOFTWARE_ID,
+  WAGENT_BOT_LINK_ORIGIN_PREFIX,
+  isWagentBotLinkOriginSessionId,
   mcpClientScopes,
   parseMcpApprovalCode,
   type RuntimeMode,
@@ -333,6 +335,15 @@ const make = Effect.gen(function* () {
         0,
         MAX_CLIENT_NAME_LENGTH,
       );
+      if (
+        metadata.software_id === MCP_PEER_LINK_SOFTWARE_ID &&
+        name.toLowerCase().startsWith(WAGENT_BOT_LINK_ORIGIN_PREFIX)
+      ) {
+        return yield* new AuthMcpRegistrationError({
+          error: "invalid_client_metadata",
+          error_description: "Peer link client names cannot use the reserved wagent-bot: prefix.",
+        });
+      }
       const redirectUris = metadata.redirect_uris ?? [];
       if (redirectUris.length === 0 || redirectUris.length > MAX_REDIRECT_URIS) {
         return yield* new AuthMcpRegistrationError({
@@ -630,8 +641,11 @@ export const layerMcpClientAuthenticator = Layer.effect(
       authenticate: Effect.fn("McpHttpServer.McpClientAuthenticator.authenticate")(
         function (request) {
           return environmentAuth.authenticateMcpClient(request).pipe(
-            Effect.flatMap((client) =>
-              Clock.currentTimeMillis.pipe(
+            Effect.flatMap((client) => {
+              if (client.peerLink && isWagentBotLinkOriginSessionId(client.sessionId)) {
+                return Effect.undefined;
+              }
+              return Clock.currentTimeMillis.pipe(
                 Effect.map((issuedAt): McpInvocationContext.McpInvocationScope => ({
                   environmentId,
                   requestNamespace: `client:${client.sessionId}`,
@@ -651,8 +665,8 @@ export const layerMcpClientAuthenticator = Layer.effect(
                   ]),
                   issuedAt,
                 })),
-              ),
-            ),
+              );
+            }),
             Effect.catch((error) =>
               (EnvironmentAuth.isServerAuthCredentialError(error)
                 ? Effect.void

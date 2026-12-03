@@ -1,8 +1,8 @@
-import { type ProjectMutation } from "@t3tools/contracts";
+import { isWagentBotProjectId, type ProjectMutation } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { type ProjectCloneTracker } from "./ProjectCloneTracker.ts";
-import { type ProjectService } from "./ProjectService.ts";
+import { ProjectInvalidError, type ProjectService } from "./ProjectService.ts";
 
 type ProjectMutations = Pick<ProjectService["Service"], "create" | "delete" | "update">;
 
@@ -10,6 +10,12 @@ export const projectMutationOperation = Effect.fn("projectMutationOperation")(fu
   projects: ProjectMutations,
   mutation: ProjectMutation,
 ) {
+  if (isWagentBotProjectId(mutation.projectId)) {
+    return yield* new ProjectInvalidError({
+      projectId: mutation.projectId,
+      detail: "Wagent Bot managed projects cannot be created or modified directly.",
+    });
+  }
   switch (mutation.type) {
     case "project.create":
       return yield* projects.create({

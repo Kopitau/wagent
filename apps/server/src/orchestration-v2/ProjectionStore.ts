@@ -2,6 +2,11 @@ import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwarene
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
+import {
+  canScopeAccessThreadShell,
+  WagentBotInternalAccess,
+  type WagentBotThreadBoundaryInfo,
+} from "./WagentBotAccess.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -530,6 +535,7 @@ export type ActiveThreadListEntry = Pick<
   | "title"
   | "lineage"
   | "delegatedFrom"
+  | "linkOrigin"
   | "settledOverride"
   | "settledAt"
   | "snoozedUntil"
@@ -593,6 +599,10 @@ export interface ProjectionStoreV2Shape {
     readonly threadId: ThreadId;
     readonly itemId: TurnItemId;
   }) => Effect.Effect<OrchestrationV2TurnItem | null, ProjectionStoreV2Error>;
+  /** Minimal thread ownership metadata including deleted threads, for fail-closed Bot boundary checks. */
+  readonly getThreadBoundaryInfo: (
+    threadId: ThreadId,
+  ) => Effect.Effect<WagentBotThreadBoundaryInfo | null, ProjectionStoreV2Error>;
   readonly getMessagesById: (
     threadId: ThreadId,
     messageIds: ReadonlyArray<MessageId>,
@@ -6740,12 +6750,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     // result, are a floor for the export. Other stored bytes are not: decoding drops fields. A
     // rolled back run is the only way the export hides a tool row, and rows a fork inherits only
     // add to it. The output sum parses payloads, so it runs only when the tool rows exceed `limit`.
-    const getTranscriptByteFloor: ProjectionStoreV2Shape["getTranscriptByteFloor"] = (
-      threadId,
-      limit,
-    ) =>
-      sql<{ bytes: number }>`
-        WITH tool_rows AS (
+    const getTranscriptByteFloor: ProjectionStoreV2Shape["getTranscriptByteFloor"] = Effect.fn(
+      "ProjectionStoreV2.getTranscriptByteFloor",
+    )(function* (threadId, limit) {
+      const botAccess = yield* WagentBotInternalAccess;
+      const rows = yield* sql<{
+        readonly project_id: string | null;
+        readonly link_origin_session_id: string | null;
+        readonly bytes: number;
+      }>`
+        WITH thread_access AS (
+          SELECT
+            project_id,
+            json_extract(payload_json, '$.linkOrigin.sessionId') AS link_origin_session_id
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${threadId}
+        ),
+        tool_rows AS (
           SELECT payload_json FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId}
             AND type IN ('command_execution', 'dynamic_tool')
@@ -6754,23 +6775,40 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               WHERE thread_id = ${threadId} AND status = 'rolled_back'
             ))
         )
-        SELECT CASE
-          WHEN (SELECT COALESCE(SUM(octet_length(payload_json)), 0) FROM tool_rows) <= ${limit}
-            THEN 0
-          ELSE (
-            -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
-            SELECT COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN (
-              SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
-              FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
-              WHERE leaf.type = 'text'
-            ) ELSE 0 END), 0)
-            FROM tool_rows
-          )
-        END AS bytes
-      `.pipe(
-        Effect.map((rows) => rows[0]?.bytes ?? 0),
-        Effect.mapError(controlReadError(threadId)),
-      );
+        SELECT
+          (SELECT project_id FROM thread_access) AS project_id,
+          (SELECT link_origin_session_id FROM thread_access) AS link_origin_session_id,
+          CASE
+            WHEN (SELECT COALESCE(SUM(octet_length(payload_json)), 0) FROM tool_rows) <= ${limit}
+              THEN 0
+            ELSE (
+              -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
+              SELECT COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN (
+                SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
+                FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
+                WHERE leaf.type = 'text'
+              ) ELSE 0 END), 0)
+              FROM tool_rows
+            )
+          END AS bytes
+      `.pipe(Effect.mapError(controlReadError(threadId)));
+      const row = rows[0];
+      if (
+        row !== undefined &&
+        row.project_id !== null &&
+        !canScopeAccessThreadShell(botAccess, {
+          id: threadId,
+          projectId: row.project_id,
+          linkOrigin:
+            row.link_origin_session_id === null
+              ? undefined
+              : { sessionId: row.link_origin_session_id },
+        })
+      ) {
+        return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+      }
+      return row?.bytes ?? 0;
+    });
     const getRunCount: ProjectionStoreV2Shape["getRunCount"] = (threadId) =>
       sql<{
         count: number;
@@ -6816,17 +6854,78 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError(controlReadError(threadId)),
       );
 
-    const getTurnItem: ProjectionStoreV2Shape["getTurnItem"] = ({ threadId, itemId }) =>
-      sql<{ payload_json: string }>`SELECT payload_json
-        FROM orchestration_v2_projection_turn_items
-        WHERE turn_item_id = ${itemId} AND thread_id = ${threadId}`.pipe(
-        Effect.flatMap((rows) =>
-          rows[0] === undefined
-            ? Effect.succeed(null)
-            : decodeTurnItemPayload(rows[0].payload_json),
-        ),
+    const getThreadBoundaryInfo: ProjectionStoreV2Shape["getThreadBoundaryInfo"] = Effect.fn(
+      "ProjectionStoreV2.getThreadBoundaryInfo",
+    )(function* (threadId) {
+      const rows = yield* sql<{
+        readonly project_id: string;
+        readonly link_origin_session_id: string | null;
+        readonly deleted_at: string | null;
+      }>`
+        SELECT
+          project_id,
+          json_extract(payload_json, '$.linkOrigin.sessionId') AS link_origin_session_id,
+          deleted_at
+        FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${threadId}
+        LIMIT 1
+      `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
+      const row = rows[0];
+      if (row === undefined) {
+        return null;
+      }
+      return {
+        projectId: ProjectId.make(row.project_id),
+        ...(row.link_origin_session_id === null
+          ? {}
+          : { linkOrigin: { sessionId: row.link_origin_session_id } }),
+        deletedAt: row.deleted_at,
+      } satisfies WagentBotThreadBoundaryInfo;
+    });
+
+    const getTurnItem: ProjectionStoreV2Shape["getTurnItem"] = Effect.fn(
+      "ProjectionStoreV2.getTurnItem",
+    )(function* ({ threadId, itemId }) {
+      const botAccess = yield* WagentBotInternalAccess;
+      const rows = yield* sql<{
+        readonly payload_json: string;
+        readonly project_id: string | null;
+        readonly link_origin_session_id: string | null;
+      }>`
+        SELECT
+          i.payload_json,
+          t.project_id,
+          json_extract(t.payload_json, '$.linkOrigin.sessionId') AS link_origin_session_id
+        FROM orchestration_v2_projection_turn_items AS i
+        LEFT JOIN orchestration_v2_projection_threads AS t
+          ON t.thread_id = i.thread_id
+        WHERE i.turn_item_id = ${itemId} AND i.thread_id = ${threadId}
+        LIMIT 1
+      `.pipe(Effect.mapError(controlReadError(threadId)));
+      const row = rows[0];
+      if (row === undefined) {
+        return null;
+      }
+      if (row.project_id !== null) {
+        if (
+          !canScopeAccessThreadShell(botAccess, {
+            id: threadId,
+            projectId: row.project_id,
+            linkOrigin:
+              row.link_origin_session_id === null
+                ? undefined
+                : { sessionId: row.link_origin_session_id },
+          })
+        ) {
+          return null;
+        }
+      } else if (botAccess !== undefined) {
+        return null;
+      }
+      return yield* decodeTurnItemPayload(row.payload_json).pipe(
         Effect.mapError(controlReadError(threadId)),
       );
+    });
 
     // A run fork shows its source's history through the fork run without copying it, and every
     // run fork below it shows that history too. Returns the last source run live forks show, with
@@ -9660,6 +9759,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly delegated_from_environment_id: string | null;
         readonly delegated_from_thread_id: string | null;
         readonly delegated_from_title: string | null;
+        readonly link_origin_session_id: string | null;
+        readonly link_origin_label: string | null;
         readonly settled_override: string | null;
         readonly settled_at: string | null;
         readonly snoozed_until: string | null;
@@ -9677,6 +9778,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           json_extract(t.payload_json, '$.delegatedFrom.environmentId') AS delegated_from_environment_id,
           json_extract(t.payload_json, '$.delegatedFrom.threadId') AS delegated_from_thread_id,
           json_extract(t.payload_json, '$.delegatedFrom.title') AS delegated_from_title,
+          json_extract(t.payload_json, '$.linkOrigin.sessionId') AS link_origin_session_id,
+          json_extract(t.payload_json, '$.linkOrigin.label') AS link_origin_label,
           json_extract(t.payload_json, '$.settledOverride') AS settled_override,
           json_extract(t.payload_json, '$.settledAt') AS settled_at,
           json_extract(t.payload_json, '$.snoozedUntil') AS snoozed_until
@@ -9699,6 +9802,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 environmentId: EnvironmentId.make(row.delegated_from_environment_id),
                 threadId: ThreadId.make(row.delegated_from_thread_id),
                 title: row.delegated_from_title ?? "",
+              },
+            }),
+        ...(row.link_origin_session_id === null
+          ? {}
+          : {
+              linkOrigin: {
+                sessionId: row.link_origin_session_id,
+                label: row.link_origin_label ?? "",
               },
             }),
         settledOverride:
@@ -9906,6 +10017,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),
       getThreadShell: readOnReader(getThreadShell),
+      getThreadBoundaryInfo: readOnReader(getThreadBoundaryInfo),
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),
       getThread: readOnReader(getThread),
       findThread: readOnReader(findThread),

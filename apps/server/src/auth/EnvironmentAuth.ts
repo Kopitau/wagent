@@ -16,6 +16,8 @@ import {
   type AuthPairingCredentialResult,
   type AuthSessionId,
   type AuthSessionState,
+  WAGENT_BOT_LINK_ORIGIN_PREFIX,
+  isWagentBotLinkOriginSessionId,
   authScopeResponse,
   type ServerAuthDescriptor,
   type ServerAuthSessionMethod,
@@ -1664,6 +1666,11 @@ export const make = Effect.gen(function* () {
               diagnostic: "Only MCP client sessions are accepted here.",
             });
           }
+          if (session.peerLink === true && isWagentBotLinkOriginSessionId(session.sessionId)) {
+            return yield* new ServerAuthInvalidCredentialError({
+              diagnostic: "Peer link sessions cannot use the reserved wagent-bot: prefix.",
+            });
+          }
           const client = {
             sessionId: session.sessionId,
             label: session.client.label ?? "MCP client",
@@ -1702,6 +1709,16 @@ export const make = Effect.gen(function* () {
   });
 
   const issueMcpClientSession: EnvironmentAuth["Service"]["issueMcpClientSession"] = (input) => {
+    if (
+      input.peerLink === true &&
+      input.label.trim().toLowerCase().startsWith(WAGENT_BOT_LINK_ORIGIN_PREFIX)
+    ) {
+      return Effect.fail(
+        new ServerAuthSessionTokenIssueError({
+          cause: "Peer link clients cannot use the reserved wagent-bot: prefix.",
+        }),
+      );
+    }
     const issue = sessions
       .issue({
         subject: MCP_CLIENT_SUBJECT,

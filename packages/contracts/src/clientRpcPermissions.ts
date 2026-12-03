@@ -133,9 +133,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.wagentAbort]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentNewSession]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentDecideApproval]: AuthOrchestrationOperateScope,
+  [WS_METHODS.wagentAnswerInteraction]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentImportExportToLibrary]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentConvertToDoc]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentUpdateConfig]: AuthSettingsWriteScope,
+  [WS_METHODS.wagentBotsMutate]: AuthSettingsWriteScope,
   // The server runs this file: saving it is running code there, as a terminal does.
   [WS_METHODS.workflowsSaveDefinition]: AuthTerminalOperateScope,
   [WS_METHODS.workflowsDeleteDefinition]: AuthTerminalOperateScope,
@@ -183,15 +185,18 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.guestShareCreate) {
     return [AuthAccessWriteScope, AuthOrchestrationReadScope];
   }
-  // Updating Wagent config can change model/API keys, Telegram bot token, and wkb token.
-  if (method === WS_METHODS.wagentUpdateConfig) {
+  // Updating Wagent config or bot channels can change model/API keys, channel tokens, and pairing allowlists.
+  if (method === WS_METHODS.wagentUpdateConfig || method === WS_METHODS.wagentBotsMutate) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
   // Updating ima config manages server-stored secrets and external knowledge base endpoints.
   if (method === WS_METHODS.libraryUpdateImaConfig) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
-  if (method === WS_METHODS.subscribeWagentEvents) {
+  if (
+    method === WS_METHODS.subscribeWagentEvents ||
+    method === WS_METHODS.subscribeWagentBotEvents
+  ) {
     return [AuthOrchestrationReadScope];
   }
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)

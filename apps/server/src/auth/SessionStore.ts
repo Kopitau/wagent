@@ -3,6 +3,7 @@ import {
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   AuthEnvironmentScopes,
+  isWagentBotLinkOriginSessionId,
   type AuthClientMetadata,
   type AuthClientSession,
   type AuthEnvironmentScope,
@@ -731,6 +732,12 @@ const make = Effect.gen(function* () {
           .uuidV4()
           .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause }))),
       );
+      if (input?.peerLink === true && isWagentBotLinkOriginSessionId(sessionId)) {
+        return yield* new SessionCredentialIssueError({
+          sessionId,
+          cause: "Peer link session IDs cannot use the reserved wagent-bot: prefix.",
+        });
+      }
       const issuedAt = yield* DateTime.now;
       const expiresAt = DateTime.add(issuedAt, {
         milliseconds: Duration.toMillis(input?.ttl ?? DEFAULT_SESSION_TTL),

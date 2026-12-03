@@ -27,6 +27,15 @@ export type BrowserProfile = typeof BrowserProfile.Type;
 
 export const DEFAULT_BROWSER_PROFILE_ID: BrowserProfileId = "default";
 export const INCOGNITO_BROWSER_PROFILE_ID: BrowserProfileId = "incognito";
+const WAGENT_BOT_BROWSER_PROFILE_PREFIX = "wagent-bot-";
+
+export function wagentBotBrowserProfileId(botId: string): BrowserProfileId {
+  return `${WAGENT_BOT_BROWSER_PROFILE_PREFIX}${botId}` as BrowserProfileId;
+}
+
+export function isWagentBotBrowserProfileId(id: string | undefined | null): boolean {
+  return typeof id === "string" && id.startsWith(WAGENT_BOT_BROWSER_PROFILE_PREFIX);
+}
 
 export const BUILT_IN_BROWSER_PROFILES: ReadonlyArray<BrowserProfile> = [
   { id: DEFAULT_BROWSER_PROFILE_ID, name: "Default", kind: "persistent" },
@@ -44,7 +53,7 @@ export function resolveBrowserProfiles(
   const seen = new Set(BUILT_IN_BROWSER_PROFILES.map((profile) => profile.id));
   const resolved = [...BUILT_IN_BROWSER_PROFILES];
   for (const profile of userProfiles) {
-    if (seen.has(profile.id)) continue;
+    if (seen.has(profile.id) || isWagentBotBrowserProfileId(profile.id)) continue;
     seen.add(profile.id);
     resolved.push(profile.kind === "persistent" ? profile : { ...profile, kind: "persistent" });
   }

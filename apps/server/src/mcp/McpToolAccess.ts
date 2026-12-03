@@ -7,6 +7,7 @@ import {
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -22,6 +23,13 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  isWagentBotDelegatedCodingThread,
+  WagentBotInternalAccess,
+  wagentBotIdOfThreadShell,
+} from "../orchestration-v2/WagentBotAccess.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import {
   assertFullAccessNamingLink,
@@ -30,6 +38,11 @@ import {
   callerLinkOrigin,
 } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import {
+  isToolAllowedForWagentBot,
+  isWagentBotOnlyTool,
+  WagentBotThreadBindings,
+} from "./wagentBotPolicy.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import {
   assertFullAccess,
@@ -448,13 +461,235 @@ const linksUnavailable = new OrchestratorMcpFailure({
 const THREAD_ONLY = new Set<unknown>([
   McpInvocationContext.hiddenFromOutsideClients,
   McpInvocationContext.hiddenWithoutBackgroundWait,
+  McpInvocationContext.visibleOnlyToWagentBots,
+  McpInvocationContext.visibleOnlyToWagentBotNonSubagent,
 ]);
 
+interface ResolvedBotCallAccess {
+  readonly botId: string;
+  readonly isDelegatedCodingThread: boolean;
+  readonly enableBrowser: boolean;
+  readonly allowedProjectIds: ReadonlyArray<string>;
+  readonly resolveLiveAllowedProjectIds?: (() => Effect.Effect<ReadonlyArray<string>>) | undefined;
+}
+
+interface ResolvedCallerIdentity {
+  readonly botAccess: ResolvedBotCallAccess | undefined;
+  readonly isSubagent: boolean;
+  readonly lineageUnverified: boolean;
+}
+
+const resolveCallerWagentBotAccess = Effect.fnUntraced(function* (
+  scope: McpInvocationContext.McpInvocationScope | undefined,
+): Effect.fn.Return<ResolvedCallerIdentity, OrchestratorMcpFailure> {
+  if (scope === undefined) {
+    return { botAccess: undefined, isSubagent: false, lineageUnverified: false };
+  }
+  let botId = scope.wagentBotId;
+  let isDelegatedCodingThread = scope.wagentBotPolicy?.isDelegatedCodingThread === true;
+  let effectiveSubagent = scope.thread?.subagent === true;
+  let lineageUnverified = scope.thread?.lineageUnverified === true;
+  const bindingsOpt = yield* Effect.serviceOption(WagentBotThreadBindings);
+  if (
+    scope.thread !== undefined &&
+    (botId === undefined ||
+      scope.wagentBotPolicy === undefined ||
+      lineageUnverified ||
+      (!isDelegatedCodingThread && !effectiveSubagent))
+  ) {
+    let resolvedIdentity = false;
+    if (Option.isSome(bindingsOpt)) {
+      const boundResult = yield* bindingsOpt.value
+        .resolveThreadBinding(scope.thread.threadId)
+        .pipe(Effect.result);
+      if (boundResult._tag === "Failure") {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Unable to verify caller thread Wagent Bot binding.",
+        });
+      }
+      if (boundResult.success !== undefined) {
+        botId = botId ?? boundResult.success.botId;
+        if (lineageUnverified) {
+          effectiveSubagent = false;
+          lineageUnverified = false;
+        }
+        resolvedIdentity = true;
+      }
+    }
+    if (!resolvedIdentity) {
+      const threadsOpt = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+      if (Option.isSome(threadsOpt)) {
+        const shellResult = yield* threadsOpt.value
+          .getThreadShell(scope.thread.threadId)
+          .pipe(Effect.result);
+        if (shellResult._tag === "Failure") {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Unable to verify caller thread identity.",
+          });
+        }
+        if (shellResult.success !== null) {
+          const lineage = shellResult.success.lineage as
+            | { readonly relationshipToParent?: string | null }
+            | undefined;
+          const shellIsSubagent =
+            lineage === undefined ? undefined : lineage.relationshipToParent === "subagent";
+          if (botId === undefined) {
+            botId = wagentBotIdOfThreadShell(shellResult.success);
+          }
+          if (isWagentBotDelegatedCodingThread(shellResult.success)) {
+            isDelegatedCodingThread = true;
+          }
+          if (shellIsSubagent !== undefined) {
+            if (lineageUnverified) {
+              effectiveSubagent = shellIsSubagent;
+              lineageUnverified = false;
+            } else {
+              effectiveSubagent = effectiveSubagent || shellIsSubagent;
+            }
+          }
+          resolvedIdentity = true;
+        }
+      }
+    }
+    if (!resolvedIdentity) {
+      const projectionsOpt = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+      if (Option.isSome(projectionsOpt)) {
+        const shellResult = yield* projectionsOpt.value
+          .getThreadShell(scope.thread.threadId)
+          .pipe(Effect.result);
+        if (shellResult._tag === "Failure") {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Unable to verify caller thread identity from ProjectionStore.",
+          });
+        }
+        if (shellResult.success !== null) {
+          const lineage = shellResult.success.lineage as
+            | { readonly relationshipToParent?: string | null }
+            | undefined;
+          const shellIsSubagent =
+            lineage === undefined ? undefined : lineage.relationshipToParent === "subagent";
+          if (botId === undefined) {
+            botId = wagentBotIdOfThreadShell(shellResult.success);
+          }
+          if (isWagentBotDelegatedCodingThread(shellResult.success)) {
+            isDelegatedCodingThread = true;
+          }
+          if (shellIsSubagent !== undefined) {
+            if (lineageUnverified) {
+              effectiveSubagent = shellIsSubagent;
+              lineageUnverified = false;
+            } else {
+              effectiveSubagent = effectiveSubagent || shellIsSubagent;
+            }
+          }
+          resolvedIdentity = true;
+        }
+      }
+    }
+    if (lineageUnverified) {
+      effectiveSubagent = true;
+    }
+  }
+  if (botId === undefined) {
+    return {
+      botAccess: undefined,
+      isSubagent: effectiveSubagent,
+      lineageUnverified,
+    };
+  }
+  if (isDelegatedCodingThread) {
+    return {
+      botAccess: {
+        botId,
+        isDelegatedCodingThread: true,
+        enableBrowser: false,
+        allowedProjectIds: [],
+      },
+      isSubagent: effectiveSubagent,
+      lineageUnverified,
+    };
+  }
+  if (Option.isSome(bindingsOpt) && bindingsOpt.value.resolveBotPolicy) {
+    const resolveBotPolicy = bindingsOpt.value.resolveBotPolicy;
+    const livePolicy = yield* resolveBotPolicy(botId).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterrupts(cause),
+        () => Effect.undefined,
+      ),
+    );
+    return {
+      botAccess: {
+        botId,
+        isDelegatedCodingThread: false,
+        enableBrowser: livePolicy?.enableBrowser === true,
+        allowedProjectIds: livePolicy?.allowedProjectIds ?? [],
+        resolveLiveAllowedProjectIds: () =>
+          resolveBotPolicy(botId).pipe(
+            Effect.map((policy) => policy?.allowedProjectIds ?? []),
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterrupts(cause),
+              () => Effect.succeed([]),
+            ),
+          ),
+      },
+      isSubagent: effectiveSubagent,
+      lineageUnverified,
+    };
+  }
+  return {
+    botAccess: {
+      botId,
+      isDelegatedCodingThread: false,
+      enableBrowser: scope.wagentBotPolicy?.enableBrowser === true,
+      allowedProjectIds: scope.wagentBotPolicy?.allowedProjectIds ?? [],
+    },
+    isSubagent: effectiveSubagent,
+    lineageUnverified,
+  };
+});
+
+const enforceWagentBotCallPolicy = Effect.fnUntraced(function* (
+  name: string,
+  scope: McpInvocationContext.McpInvocationScope | undefined,
+) {
+  const identity = yield* resolveCallerWagentBotAccess(scope);
+  const { botAccess, isSubagent } = identity;
+  if (botAccess !== undefined) {
+    if (
+      !isToolAllowedForWagentBot(name, {
+        isSubagent,
+        isDelegatedCodingThread: botAccess.isDelegatedCodingThread,
+        enableBrowser: botAccess.enableBrowser,
+        hasAllowedProjects: botAccess.allowedProjectIds.length > 0,
+      })
+    ) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: botAccess.isDelegatedCodingThread
+          ? `Tool '${name}' is not permitted inside delegated coding threads of Wagent Bot '${botAccess.botId}'.`
+          : isSubagent
+            ? `Tool '${name}' is not permitted for delegated subagents of Wagent Bot '${botAccess.botId}'.`
+            : `Tool '${name}' is not enabled on the Wagent Bot MCP allowlist for '${botAccess.botId}'.`,
+      });
+    }
+    return identity;
+  }
+  if (isWagentBotOnlyTool(name)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: `Tool '${name}' is only available inside Wagent Bot threads.`,
+    });
+  }
+  return identity;
+});
+
 /**
- * Every tool that takes a linked environment runs there the same way: its
- * declaration checks the caller here, and the same call goes to the other
- * environment, which checks the rest. The handler here never sees
- * `environmentId`, so it cannot leak into what it writes.
+ * Every tool registered through `McpToolAccess` enforces the bidirectional Wagent Bot
+ * allowlist at call time, and tools taking a linked environment forward only after checking
+ * the caller here (never forwarding Bot callers to linked peers).
  */
 const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record<string, Tool.Any>>(
   toolkit: Toolkit.Toolkit<Tools>,
@@ -475,26 +710,95 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       return yield* Effect.die(
         `${name} acts as its calling thread, so outside clients must not be offered it.`,
       );
-    if (!takesLinkedEnvironment(tool)) continue;
+    const hasLinkedEnvironment = takesLinkedEnvironment(tool);
     const forwarded = forwardedOf(declaration) as
       | Forwarded<object, unknown, Tool.Failure<Tools[keyof Tools]>, never>
       | undefined;
-    if (remote === undefined)
+    if (hasLinkedEnvironment && remote === undefined)
       return yield* Effect.die(
         `${name} takes a linked environment, but it acts as its calling thread, which is here.`,
       );
     const here = handlers[name] as (
       params: object,
     ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
-    handlers[name] = ({ environmentId, ...params }: { readonly environmentId?: EnvironmentId }) =>
+    handlers[name] = (rawParams: { readonly environmentId?: EnvironmentId }) =>
       Effect.gen(function* () {
-        const scope = yield* McpInvocationContext.McpInvocationContext;
-        const target = PeerForwarding.remoteTarget(scope, environmentId);
-        if (target === undefined) return yield* here(params);
-        if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
+        const scopeOption = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+        const scope = Option.getOrUndefined(scopeOption);
+        const identity = yield* enforceWagentBotCallPolicy(name, scope);
+        const botAccess = identity.botAccess;
+        const effectiveThread =
+          scope?.thread === undefined
+            ? undefined
+            : identity.isSubagent === (scope.thread.subagent === true) &&
+                identity.lineageUnverified === (scope.thread.lineageUnverified === true)
+              ? scope.thread
+              : {
+                  threadId: scope.thread.threadId,
+                  providerSessionId: scope.thread.providerSessionId,
+                  providerInstanceId: scope.thread.providerInstanceId,
+                  subagent: identity.isSubagent,
+                  ...(identity.lineageUnverified ? { lineageUnverified: true } : {}),
+                };
+        const runHere = (params: object) => {
+          const effect = here(params);
+          if (botAccess === undefined) {
+            if (scope !== undefined && effectiveThread !== scope.thread) {
+              return effect.pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                  ...scope,
+                  thread: effectiveThread,
+                }),
+              );
+            }
+            return effect;
+          }
+          const withBotAccess = effect.pipe(
+            Effect.provideService(WagentBotInternalAccess, {
+              botId: botAccess.botId,
+              allowedProjectIds: botAccess.allowedProjectIds,
+              isDelegatedCodingThread: botAccess.isDelegatedCodingThread,
+              ...(botAccess.resolveLiveAllowedProjectIds === undefined
+                ? {}
+                : { resolveLiveAllowedProjectIds: botAccess.resolveLiveAllowedProjectIds }),
+              ...(scope?.thread?.threadId === undefined
+                ? {}
+                : { callerThreadId: scope.thread.threadId }),
+            }),
+          );
+          return scope !== undefined
+            ? withBotAccess.pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                  ...scope,
+                  thread: effectiveThread,
+                  wagentBotId: botAccess.botId,
+                  wagentBotPolicy: {
+                    enableBrowser: botAccess.enableBrowser,
+                    allowedProjectIds: botAccess.allowedProjectIds,
+                    isDelegatedCodingThread: botAccess.isDelegatedCodingThread,
+                  },
+                }),
+              )
+            : withBotAccess;
+        };
+        if (!hasLinkedEnvironment) {
+          return yield* runHere(rawParams);
+        }
+        const { environmentId, ...params } = rawParams;
+        const resolvedScope = yield* McpInvocationContext.McpInvocationContext;
+        const target = PeerForwarding.remoteTarget(resolvedScope, environmentId);
+        if (target === undefined) return yield* runHere(params);
+        if (botAccess !== undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Wagent Bot '${botAccess.botId}' cannot invoke tools on linked remote environments.`,
+          });
+        }
+        if (resolvedScope.linkedEnvironments === false)
+          return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
-        const result = yield* forwarding.value.call(scope, tool, target, {
+        const result = yield* forwarding.value.call(resolvedScope, tool, target, {
           ...params,
           environmentId,
         });

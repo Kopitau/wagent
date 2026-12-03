@@ -1,3 +1,4 @@
+import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Preview from "../../../preview/Manager.ts";
 import { requireThreadMcpCapability } from "../../McpInvocationContext.ts";
@@ -15,12 +16,16 @@ export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
     Effect.gen(function* () {
       const { scope, manager } = yield* access;
       const result = yield* manager.list({ threadId: scope.thread.threadId });
+      const visibleSessions =
+        scope.wagentBotId !== undefined
+          ? result.sessions.filter((session) => session.runtime === "server")
+          : result.sessions;
       const start = input.cursor ?? 0;
       const end = start + (input.limit ?? 20);
       return {
         ...result,
-        sessions: result.sessions.slice(start, end),
-        nextCursor: end < result.sessions.length ? end : null,
+        sessions: visibleSessions.slice(start, end),
+        nextCursor: end < visibleSessions.length ? end : null,
       };
     }),
   ),
@@ -34,6 +39,12 @@ export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
         const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
         yield* broker.invoke({ scope, operation: "close", input: {}, tabId: input.tabId });
         return {};
+      }
+      if (scope.wagentBotId !== undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: `Wagent Bot '${scope.wagentBotId}' may close only isolated server browser tabs.`,
+        });
       }
       yield* manager
         .close({ threadId: scope.thread.threadId, tabId: input.tabId })

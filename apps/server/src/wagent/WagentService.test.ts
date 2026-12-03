@@ -146,6 +146,7 @@ it.effect(
           const secretStore = yield* ServerSecretStore.ServerSecretStore;
 
           // 1. Update secrets & enable Telegram channel — secrets stored in ServerSecretStore, masked in status
+          const bootRev = (yield* wagent.status).config.channelsRevision ?? 0;
           const updated = yield* wagent.updateConfig({
             kbUrl: "https://kb.example.invalid/kb/mcp",
             telegramEnabled: true,
@@ -153,6 +154,7 @@ it.effect(
             telegramBotToken: "123456:fake-tg-token",
             deepseekApiKey: "sk-deepseek-secret",
             wkbToken: "wkb-bearer-secret",
+            expectedChannelsRevision: bootRev,
           });
           expect(updated.status.telegramConnected).toBe(true);
           expect(updated.status.config.hasTelegramBotToken).toBe(true);
@@ -243,6 +245,7 @@ it.effect(
           const cleared = yield* wagent.updateConfig({
             telegramBotToken: null,
             telegramEnabled: false,
+            expectedChannelsRevision: updated.status.config.channelsRevision ?? 0,
           });
           expect(cleared.status.config.hasTelegramBotToken).toBe(false);
           expect(cleared.status.telegramConnected).toBe(false);
@@ -369,7 +372,10 @@ it.effect(
         // 3. Multi-key rollback continues restoring remaining keys even if one restore dies with a defect
         yield* fs.remove(path.join(wagentCfgDir, "config.json"), { force: true });
         rawMap.set("wagent-deepseek-api-key", new TextEncoder().encode("prev-deepseek"));
-        rawMap.set("wagent-telegram-bot-token", new TextEncoder().encode("prev-tg"));
+        rawMap.set(
+          "wagent-channel-telegram-default-bot-token",
+          new TextEncoder().encode("prev-tg"),
+        );
         let dieOnFirstRollback = false;
         const defectStoreLayer = Layer.mock(ServerSecretStore.ServerSecretStore)({
           get: (key) => Effect.succeed(Option.fromNullishOr(rawMap.get(key))),
@@ -412,31 +418,39 @@ it.effect(
         failThirdSet = true;
         setCallCount = 0;
 
+        const rollbackRev = (yield* wagentRollback.status).config.channelsRevision ?? 0;
         const failedUpdate = yield* wagentRollback
           .updateConfig({
             telegramBotToken: "new-tg",
             deepseekApiKey: "new-deepseek",
+            expectedChannelsRevision: rollbackRev,
           })
           .pipe(Effect.result);
         expect(failedUpdate._tag).toBe("Failure");
-        expect(new TextDecoder().decode(rawMap.get("wagent-telegram-bot-token")!)).toBe("prev-tg");
+        expect(
+          new TextDecoder().decode(rawMap.get("wagent-channel-telegram-default-bot-token")!),
+        ).toBe("prev-tg");
 
         // 4. Even an Effect.die defect on the 1st rollback key still restores subsequent keys, and 4-key failure preserves all 4 names
         failThirdSet = false;
         dieOnFirstRollback = true;
         setCallCount = 2;
         rawMap.set("wagent-deepseek-api-key", new TextEncoder().encode("prev-deepseek-2"));
-        rawMap.set("wagent-telegram-bot-token", new TextEncoder().encode("prev-tg-2"));
+        rawMap.set(
+          "wagent-channel-telegram-default-bot-token",
+          new TextEncoder().encode("prev-tg-2"),
+        );
         const defectUpdate = yield* wagentRollback
           .updateConfig({
             telegramBotToken: "mut-tg",
             deepseekApiKey: "mut-ds",
+            expectedChannelsRevision: rollbackRev,
           })
           .pipe(Effect.result);
         expect(defectUpdate._tag).toBe("Failure");
-        expect(new TextDecoder().decode(rawMap.get("wagent-telegram-bot-token")!)).toBe(
-          "prev-tg-2",
-        );
+        expect(
+          new TextDecoder().decode(rawMap.get("wagent-channel-telegram-default-bot-token")!),
+        ).toBe("prev-tg-2");
 
         // 5. All 4 keys failing with >120-char errors still produces a valid <=400-char WagentRuntimeError listing all 4 keys
         const fourKeyFailLayer = Layer.mock(ServerSecretStore.ServerSecretStore)({
@@ -469,6 +483,7 @@ it.effect(
         const wagentFour = ctxFour.mapUnsafe.get(
           WagentService.WagentService.key,
         ) as WagentService.WagentService["Service"];
+        const fourRev = (yield* wagentFour.status).config.channelsRevision ?? 0;
         setCallCount = 0;
         const fourErr = yield* wagentFour
           .updateConfig({
@@ -477,11 +492,12 @@ it.effect(
             deepseekApiKey: "d1",
             wkbToken: "w1",
             proxy: "http://u2:p2@127.0.0.1:7890",
+            expectedChannelsRevision: fourRev,
           })
           .pipe(Effect.flip);
         expect(fourErr._tag).toBe("WagentRuntimeError");
         expect(fourErr.message.length).toBeLessThanOrEqual(400);
-        expect(fourErr.message).toContain("wagent-telegram-bot-token");
+        expect(fourErr.message).toContain("wagent-channel-telegram-default-bot-token");
         expect(fourErr.message).toContain("wagent-deepseek-api-key");
         expect(fourErr.message).toContain("wagent-wkb-token");
         expect(fourErr.message).toContain("wagent-proxy-url");

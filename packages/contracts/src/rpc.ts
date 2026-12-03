@@ -56,6 +56,13 @@ import {
 import {
   WagentAbortInput,
   WagentAbortResult,
+  WagentAnswerInteractionInput,
+  WagentAnswerInteractionResult,
+  WagentBotEvent,
+  WagentBotsMutateInput,
+  WagentBotsMutateResult,
+  WagentBotsQueryInput,
+  WagentBotsQueryResult,
   WagentConvertToDocInput,
   WagentConvertToDocResult,
   WagentDecideApprovalInput,
@@ -897,7 +904,11 @@ export const WS_METHODS = {
   wagentImportExportToLibrary: "wagent.importExportToLibrary",
   wagentConvertToDoc: "wagent.convertToDoc",
   wagentUpdateConfig: "wagent.updateConfig",
+  wagentBotsQuery: "wagent.botsQuery",
+  wagentBotsMutate: "wagent.botsMutate",
+  wagentAnswerInteraction: "wagent.answerInteraction",
   subscribeWagentEvents: "subscribeWagentEvents",
+  subscribeWagentBotEvents: "subscribeWagentBotEvents",
 
   subscribeVcsStatus: "subscribeVcsStatus",
   subscribeVcsBranch: "subscribeVcsBranch",
@@ -2199,8 +2210,32 @@ const WsWagentUpdateConfigRpc = Rpc.make(WS_METHODS.wagentUpdateConfig, {
   error: Schema.Union([WagentRpcError, EnvironmentAuthorizationError]),
 });
 
+const WsWagentBotsQueryRpc = Rpc.make(WS_METHODS.wagentBotsQuery, {
+  payload: WagentBotsQueryInput,
+  success: WagentBotsQueryResult,
+  error: Schema.Union([WagentRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsWagentBotsMutateRpc = Rpc.make(WS_METHODS.wagentBotsMutate, {
+  payload: WagentBotsMutateInput,
+  success: WagentBotsMutateResult,
+  error: Schema.Union([WagentRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsWagentAnswerInteractionRpc = Rpc.make(WS_METHODS.wagentAnswerInteraction, {
+  payload: WagentAnswerInteractionInput,
+  success: WagentAnswerInteractionResult,
+  error: Schema.Union([WagentRpcError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeWagentEventsRpc = Rpc.make(WS_METHODS.subscribeWagentEvents, {
   success: WagentEvent,
+  error: Schema.Union([WagentRpcError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsSubscribeWagentBotEventsRpc = Rpc.make(WS_METHODS.subscribeWagentBotEvents, {
+  success: WagentBotEvent,
   error: Schema.Union([WagentRpcError, EnvironmentAuthorizationError]),
   stream: true,
 });
@@ -3200,7 +3235,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsWagentImportExportToLibraryRpc,
   WsWagentConvertToDocRpc,
   WsWagentUpdateConfigRpc,
+  WsWagentBotsQueryRpc,
+  WsWagentBotsMutateRpc,
+  WsWagentAnswerInteractionRpc,
   WsSubscribeWagentEventsRpc,
+  WsSubscribeWagentBotEventsRpc,
   WsShellOpenInEditorRpc,
   WsFilesystemBrowseRpc,
   WsWorkspaceListFoldersRpc,

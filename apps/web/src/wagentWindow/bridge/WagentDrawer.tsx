@@ -13,9 +13,11 @@ import {
   ArrowDownToLineIcon,
   ArrowUpFromLineIcon,
   BookOpenIcon,
+  BotIcon,
   CloudUploadIcon,
   FileDownIcon,
   FileTextIcon,
+  KeyRoundIcon,
   RefreshCwIcon,
   SendIcon,
   ServerIcon,
@@ -31,6 +33,13 @@ import { Checkbox } from "~/components/ui/checkbox";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { ScrollArea } from "~/components/ui/scroll-area";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
 import { Spinner } from "~/components/ui/spinner";
 import { Textarea } from "~/components/ui/textarea";
 import { toastManager } from "~/components/ui/toast";
@@ -40,9 +49,17 @@ import { useEnvironments } from "~/state/environments";
 import { libraryEnvironment, useLibraryWkbStatus } from "~/state/library";
 import { studyEnvironment } from "~/state/study";
 import { useAtomCommand } from "~/state/use-atom-command";
-import { useWagentLiveStatus, useWagentStatus, wagentEnvironment } from "~/state/wagent";
+import {
+  useWagentChannels,
+  useWagentLiveBots,
+  useWagentLiveStatus,
+  useWagentPendingPairings,
+  useWagentStatus,
+  wagentEnvironment,
+} from "~/state/wagent";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 
+import { PendingInteractionList } from "../bots/BotsPage";
 import { deriveWagentStatusFromServer, WagentStatusDot } from "../WagentStatusDot";
 import { publishWagentBridgeStatus } from "../wagentStatusStore";
 import type { ActiveWagentEntryContext } from "../WagentWindowContext";
@@ -77,11 +94,22 @@ export function WagentDrawer({
   const queryEnabled = environmentId !== null && Boolean(isConnected) && supportsWagent && canRead;
   const liveQuery = useWagentLiveStatus(environmentId, queryEnabled);
   const statusQuery = useWagentStatus(environmentId, queryEnabled);
+  const liveBotsQuery = useWagentLiveBots(environmentId, queryEnabled);
+  const channelsQuery = useWagentChannels(environmentId, queryEnabled);
+  const pairingsQuery = useWagentPendingPairings(environmentId, queryEnabled);
   const wkbStatusQuery = useLibraryWkbStatus(
     environmentId,
     environmentId !== null && Boolean(isConnected) && supportsLibrary,
   );
   const status: WagentStatusResult | null = liveQuery.data ?? statusQuery.data ?? null;
+  const bots = liveBotsQuery.data?.bots ?? [];
+  const pendingInteractions = liveBotsQuery.data?.pendingInteractions ?? [];
+  const channelsRevision =
+    channelsQuery.data?.action === "listChannels"
+      ? channelsQuery.data.revision
+      : (status?.config.channelsRevision ?? 0);
+  const pendingPairings =
+    pairingsQuery.data?.action === "listPendingPairings" ? pairingsQuery.data.pairings : [];
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes live Wagent bridge status to the cross-window IPC and BroadcastChannel store
   useEffect(() => {
@@ -99,6 +127,11 @@ export function WagentDrawer({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
+  const [busyInteractionId, setBusyInteractionId] = useState<string | null>(null);
+  const [selectedBotId, setSelectedBotId] = useState("default");
+  const [pairingChannelId, setPairingChannelId] = useState("");
+  const [pairingCodeInput, setPairingCodeInput] = useState("");
+  const [resolvingPairing, setResolvingPairing] = useState(false);
   const [syncingEntry, setSyncingEntry] = useState(false);
   const [pullSource, setPullSource] = useState("");
   const [pullingWkb, setPullingWkb] = useState(false);
@@ -114,6 +147,10 @@ export function WagentDrawer({
   const decideApprovalCommand = useAtomCommand(wagentEnvironment.decideApproval, {
     reportFailure: false,
   });
+  const answerInteractionCommand = useAtomCommand(wagentEnvironment.answerInteraction, {
+    reportFailure: false,
+  });
+  const botsMutateCommand = useAtomCommand(wagentEnvironment.botsMutate, { reportFailure: false });
   const importExportCommand = useAtomCommand(wagentEnvironment.importExportToLibrary, {
     reportFailure: false,
   });
@@ -261,6 +298,11 @@ export function WagentDrawer({
     }
   };
 
+  const effectiveBotId = bots.some((b) => b.id === selectedBotId)
+    ? selectedBotId
+    : (bots[0]?.id ?? "default");
+  const effectivePairingChannelId = pairingChannelId || pendingPairings[0]?.channelId || "";
+
   const handleDispatchBridgeNote = async () => {
     const trimmed = bridgePrompt.trim();
     if (!environmentId || !trimmed || !canOperate) return;
@@ -268,23 +310,113 @@ export function WagentDrawer({
     try {
       const outcome = await sendCommand({
         environmentId,
-        input: { prompt: trimmed },
+        input: { prompt: trimmed, botId: effectiveBotId },
       });
       if (outcome._tag === "Success") {
         setBridgePrompt("");
         toastManager.add({
           type: "success",
-          title: gt("Sent organization task to VPS Wagent"),
+          title: gt("Sent task to Wagent Bot"),
         });
       } else {
         toastManager.add({
           type: "error",
-          title: gt("VPS Wagent rejected task"),
+          title: gt("Wagent Bot rejected task"),
           description: errorDisplayMessage(squashAtomCommandFailure(outcome), m),
         });
       }
     } finally {
       setDispatching(false);
+    }
+  };
+
+  const handleAnswerInteraction = async (
+    interactionId: string,
+    answer: string,
+    optionId?: string,
+  ) => {
+    if (!environmentId || !canOperate) return;
+    setBusyInteractionId(interactionId);
+    try {
+      const outcome = await answerInteractionCommand({
+        environmentId,
+        input: {
+          interactionId,
+          answer,
+          ...(optionId ? { optionId } : {}),
+        },
+      });
+      if (outcome._tag !== "Success") {
+        toastManager.add({
+          type: "error",
+          title: gt("Failed to answer bot question"),
+          description: errorDisplayMessage(squashAtomCommandFailure(outcome), m),
+        });
+      }
+    } finally {
+      setBusyInteractionId(null);
+    }
+  };
+
+  const handleApprovePairingCode = async () => {
+    const code = pairingCodeInput.trim().toUpperCase();
+    const channelId = effectivePairingChannelId;
+    if (!environmentId || !canConfigure || !channelId || !code) return;
+    setResolvingPairing(true);
+    try {
+      const outcome = await botsMutateCommand({
+        environmentId,
+        input: {
+          action: "resolvePairing",
+          expectedRevision: channelsRevision,
+          channelId,
+          decision: "approve",
+          code,
+        },
+      });
+      if (outcome._tag === "Success") {
+        setPairingCodeInput("");
+        toastManager.add({
+          type: "success",
+          title: gt("Approved DM pairing"),
+        });
+      } else {
+        toastManager.add({
+          type: "error",
+          title: gt("Pairing approval failed"),
+          description: errorDisplayMessage(squashAtomCommandFailure(outcome), m),
+        });
+      }
+    } finally {
+      setResolvingPairing(false);
+    }
+  };
+
+  const handleRejectPairing = async (channelId: string, pairingId: string) => {
+    if (!environmentId || !canConfigure) return;
+    setResolvingPairing(true);
+    try {
+      const outcome = await botsMutateCommand({
+        environmentId,
+        input: {
+          action: "resolvePairing",
+          expectedRevision: channelsRevision,
+          channelId,
+          decision: "reject",
+          pairingId,
+        },
+      });
+      if (outcome._tag === "Success") {
+        toastManager.add({ type: "success", title: gt("Rejected DM pairing") });
+      } else {
+        toastManager.add({
+          type: "error",
+          title: gt("Pairing rejection failed"),
+          description: errorDisplayMessage(squashAtomCommandFailure(outcome), m),
+        });
+      }
+    } finally {
+      setResolvingPairing(false);
     }
   };
 
@@ -444,6 +576,75 @@ export function WagentDrawer({
             />
           ) : null}
 
+          <PendingInteractionList
+            interactions={pendingInteractions}
+            canOperate={canOperate}
+            busyInteractionId={busyInteractionId}
+            onAnswer={(id, answer, optId) => void handleAnswerInteraction(id, answer, optId)}
+          />
+
+          {canConfigure && pendingPairings.length > 0 ? (
+            <div
+              data-testid="wagent-drawer-pairing-section"
+              className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 p-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-medium text-foreground">
+                  <KeyRoundIcon className="size-3.5 text-warning" />
+                  <T>DM Pairing Requests</T>
+                </span>
+                <Badge variant="warning" size="sm">
+                  {pendingPairings.length}
+                </Badge>
+              </div>
+              <div className="space-y-1">
+                {pendingPairings.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 rounded border border-border/60 bg-background/70 px-2 py-1 text-2xs"
+                  >
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 truncate text-left font-mono hover:text-primary"
+                      onClick={() => setPairingChannelId(p.channelId)}
+                    >
+                      {p.channelId}: {p.username ?? p.userId}
+                    </button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={resolvingPairing}
+                      onClick={() => void handleRejectPairing(p.channelId, p.id)}
+                    >
+                      <T>Reject</T>
+                    </Button>
+                  </div>
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  size="compact"
+                  data-testid="wagent-drawer-pairing-code-input"
+                  value={pairingCodeInput}
+                  onChange={(e) => setPairingCodeInput(e.target.value)}
+                  placeholder={gt("Enter 8-char pairing code...")}
+                />
+                <Button
+                  size="xs"
+                  disabled={
+                    resolvingPairing ||
+                    !effectivePairingChannelId ||
+                    pairingCodeInput.trim().length < 8
+                  }
+                  onClick={() => void handleApprovePairingCode()}
+                >
+                  {resolvingPairing ? <Spinner /> : null}
+                  <T>Approve</T>
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
           {activeEntryContext ? (
             <div className="space-y-2 rounded-lg border border-primary/30 bg-primary/5 p-3">
               <div className="font-medium text-foreground line-clamp-1">
@@ -530,16 +731,32 @@ export function WagentDrawer({
           </div>
 
           <div className="space-y-2 rounded-lg border border-border/70 bg-background/60 p-3">
-            <div className="flex items-center justify-between">
-              <Label>
-                <T>Instruct VPS Wagent note organizer</T>
-              </Label>
-              {status?.running && environmentId ? (
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <BotIcon className="size-3.5 text-muted-foreground" />
+                <Label>
+                  <T>Quick Bot Dispatch</T>
+                </Label>
+              </div>
+              {((liveBotsQuery.data?.sessions ?? []).some(
+                (s) =>
+                  s.botId === effectiveBotId &&
+                  s.sessionKey === `bot:${effectiveBotId}:main` &&
+                  s.running,
+              ) ||
+                status?.running) &&
+              environmentId ? (
                 <Button
                   size="xs"
                   variant="destructive"
                   onClick={() => {
-                    void abortCommand({ environmentId, input: {} });
+                    void abortCommand({
+                      environmentId,
+                      input: {
+                        botId: effectiveBotId,
+                        sessionKey: `bot:${effectiveBotId}:main`,
+                      },
+                    });
                   }}
                 >
                   <SquareIcon className="size-3" />
@@ -547,11 +764,30 @@ export function WagentDrawer({
                 </Button>
               ) : null}
             </div>
+            {bots.length > 0 ? (
+              <Select
+                value={effectiveBotId}
+                onValueChange={(value) => {
+                  if (value) setSelectedBotId(value);
+                }}
+              >
+                <SelectTrigger size="compact" data-testid="wagent-drawer-bot-select">
+                  <SelectValue placeholder={gt("Select bot")} />
+                </SelectTrigger>
+                <SelectPopup>
+                  {bots.map((bot) => (
+                    <SelectItem key={bot.id} value={bot.id}>
+                      {bot.name} ({bot.toolPreset})
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            ) : null}
             <Textarea
               rows={2}
               value={bridgePrompt}
               onChange={(e) => setBridgePrompt(e.target.value)}
-              placeholder={gt("Organize VPS brain notes, merge highlights, or export markdown...")}
+              placeholder={gt("Message the selected bot...")}
             />
             <div className="flex justify-end">
               <Button
@@ -560,7 +796,7 @@ export function WagentDrawer({
                 onClick={() => void handleDispatchBridgeNote()}
               >
                 {dispatching ? <Spinner /> : <SendIcon className="size-3" />}
-                <T>Dispatch to VPS</T>
+                <T>Send to Bot</T>
               </Button>
             </div>
           </div>

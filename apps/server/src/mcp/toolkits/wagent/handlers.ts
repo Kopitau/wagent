@@ -36,7 +36,10 @@ export const layer = McpToolAccess.toLayer(
       wagent_dispatch: McpToolAccess.writesFullAccess("dispatch tasks to Wagent", (input) =>
         wagent
           .send(
-            { prompt: input.prompt },
+            {
+              prompt: input.prompt,
+              ...(input.botId === undefined ? {} : { botId: input.botId }),
+            },
             {
               source: "mcp",
               ...(input.awaitCompletion === undefined

@@ -87,6 +87,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribeWorktreeSetup
   | typeof WS_METHODS.subscribeProjectClones
   | typeof WS_METHODS.subscribeWagentEvents
+  | typeof WS_METHODS.subscribeWagentBotEvents
   | typeof WS_METHODS.terminalAttach
   | typeof WS_METHODS.terminalObserve;
 

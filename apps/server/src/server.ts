@@ -64,6 +64,7 @@ import * as IntelService from "./intel/IntelService.ts";
 import * as ZhaoxiRelayWorker from "./intel/ZhaoxiRelayWorker.ts";
 import * as ReadingAiRunner from "./library/ReadingAiRunner.ts";
 import * as LibraryHttp from "./library/http.ts";
+import * as WagentRoutineService from "./wagent/WagentRoutineService.ts";
 import * as WagentService from "./wagent/WagentService.ts";
 import * as WkbBridgeService from "./wkb/WkbBridgeService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
@@ -948,14 +949,37 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(layerThreadIssueService),
   Layer.provide(layerIssueService),
   Layer.provide(
-    Layer.mergeAll(
-      LibraryService.layer,
-      IntelService.layer.pipe(Layer.provide(LibraryService.layer)),
-      WagentService.layer.pipe(Layer.provide(LibraryService.layer)),
-    ).pipe(
-      Layer.provideMerge(ReadingAiRunner.layer.pipe(Layer.provide(ProcessRunner.layer))),
-      Layer.provide(WkbBridgeService.layer),
-    ),
+    (() => {
+      const layerLibrary = LibraryService.layer;
+      const layerIntel = IntelService.layer.pipe(Layer.provide(layerLibrary));
+      const layerWagent = WagentService.layer.pipe(
+        Layer.provide(layerLibrary),
+        Layer.provide(layerIntel),
+      );
+      const layerWagentBotBindings = WagentService.layerBotThreadBindings.pipe(
+        Layer.provide(layerWagent),
+      );
+      const layerWagentRoutines = Layer.unwrap(
+        Effect.gen(function* () {
+          const originEffect = yield* ScheduledTaskWebhookOrigin;
+          return WagentRoutineService.makeLayer({
+            resolvePublicOrigin: originEffect.pipe(
+              Effect.map((origin) => Option.fromNullishOr(origin.relayHookBaseUrl)),
+            ),
+          });
+        }),
+      ).pipe(Layer.provide(layerWagent));
+      return Layer.mergeAll(
+        layerLibrary,
+        layerIntel,
+        layerWagent,
+        layerWagentBotBindings,
+        layerWagentRoutines,
+      ).pipe(
+        Layer.provideMerge(ReadingAiRunner.layer.pipe(Layer.provide(ProcessRunner.layer))),
+        Layer.provide(WkbBridgeService.layer),
+      );
+    })(),
   ),
   // The same activity instance RunExecutionService reports to, by layer memoization.
   Layer.provide(

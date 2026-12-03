@@ -264,6 +264,12 @@ export function WagentSettingsDialog(props: {
     const usersChanged =
       parsedUsers.length !== initialConfig.allowedUserIds.length ||
       parsedUsers.some((id, idx) => id !== initialConfig.allowedUserIds[idx]);
+    const channelFieldsChanged =
+      telegramEnabled !== initialConfig.telegramEnabled ||
+      usersChanged ||
+      clearTelegramBotToken ||
+      telegramBotToken.trim().length > 0 ||
+      trimmedProxy !== initialConfig.proxy;
 
     const payload: WagentUpdateConfigInput = {
       ...(trimmedWorkspace !== initialConfig.workspace ? { workspace: trimmedWorkspace } : {}),
@@ -271,6 +277,9 @@ export function WagentSettingsDialog(props: {
       ...(trimmedKbDir !== initialConfig.kbDir ? { kbDir: trimmedKbDir } : {}),
       ...(kbUrlChanged ? { kbUrl: trimmedKbUrl } : {}),
       ...(kbUrlChanged || wkbTokenChanged ? { expectedKbUrl: initialConfig.kbUrl } : {}),
+      ...(channelFieldsChanged && initialConfig.channelsRevision !== undefined
+        ? { expectedChannelsRevision: initialConfig.channelsRevision }
+        : {}),
       ...(providerChanged || modelIdChanged || thinkingChanged
         ? {
             model: {

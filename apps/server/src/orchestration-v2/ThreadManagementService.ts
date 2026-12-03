@@ -15,6 +15,7 @@ import {
   isDelegatedAppThread,
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
+  isWagentBotProjectId,
   MessageId,
   OrchestrationV2StopWorkflowError,
   type OrchestrationV2StopWorkflowInput,
@@ -30,6 +31,7 @@ import {
   type OrchestrationV2CreationSource,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadTranscript,
@@ -43,11 +45,16 @@ import {
   type ScheduledTaskId,
   ThreadId,
   type TurnItemId,
+  wagentBotIdFromLinkOrigin,
+  wagentBotIdFromProjectId,
+  wagentBotLinkOriginSessionId,
+  wagentBotProjectId,
 } from "@t3tools/contracts";
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -56,6 +63,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -64,6 +72,7 @@ import * as Stream from "effect/Stream";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
@@ -77,8 +86,21 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
+import {
+  canScopeAccessThreadShell,
+  isHiddenWagentBotThread,
+  WAGENT_BOT_MAX_ACTIVE_THREADS,
+  WagentBotInternalAccess,
+  type WagentBotInternalAccessScope,
+  WagentBotShellStreamInspection,
+  type WagentBotThreadBoundaryInfo,
+  wagentBotIdOfThreadShell,
+  withWagentBotThreadCreateLock,
+} from "./WagentBotAccess.ts";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
+
+const isOrchestratorProjectionError = Schema.is(Orchestrator.OrchestratorProjectionError);
 
 export interface ThreadManagementProvenance {
   readonly createdBy: OrchestrationV2Actor;
@@ -480,13 +502,15 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2Error
   >;
   readonly getThreadShell: Orchestrator.OrchestratorV2["Service"]["getThreadShell"];
+  readonly getThreadBoundaryInfo: Orchestrator.OrchestratorV2["Service"]["getThreadBoundaryInfo"];
   readonly listAppOwnedChildThreadIds: Orchestrator.OrchestratorV2["Service"]["listAppOwnedChildThreadIds"];
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
   readonly getThreadTitles: Orchestrator.OrchestratorV2["Service"]["getThreadTitles"];
-  /** Omit `projectId` to list every project's threads. Side chats are never listed. */
+  /** Omit `projectId` to list every project's threads. Side chats and hidden Bot threads are excluded unless scoped to a Bot. */
   readonly listProjectThreads: (input: {
     readonly projectId?: ProjectId | undefined;
     readonly includeSubagents: boolean;
+    readonly wagentBotId?: string | undefined;
   }) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ThreadManagementError>;
   readonly sendToThread: (
     input: ThreadManagementSendInput,
@@ -730,20 +754,124 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const getThreadProjection: ThreadManagementServiceShape["getThreadProjection"] = (threadId) =>
-    ensureProjectionTranscript(threadId).pipe(
-      Effect.andThen(orchestrator.getThreadProjection(threadId)),
-    );
+  const isNotFoundProjectionError = (error: unknown): boolean =>
+    Predicate.hasProperty(error, "_tag") &&
+    error._tag === "OrchestratorProjectionError" &&
+    Predicate.hasProperty(error, "cause") &&
+    Predicate.hasProperty(error.cause, "_tag") &&
+    error.cause._tag === "ProjectionStoreThreadNotFoundError";
 
-  const getCheckpointContext: ThreadManagementServiceShape["getCheckpointContext"] = (threadId) =>
-    ensureProjectionTranscript(threadId).pipe(
-      Effect.andThen(orchestrator.getCheckpointContext(threadId)),
+  const loadThreadBoundaryInfo = Effect.fn(
+    "orchestrationV2.threadManagement.loadThreadBoundaryInfo",
+  )(function* (
+    threadId: ThreadId,
+  ): Effect.fn.Return<
+    WagentBotThreadBoundaryInfo | null,
+    Orchestrator.OrchestratorProjectionError
+  > {
+    const readBoundary =
+      typeof orchestrator.getThreadBoundaryInfo === "function"
+        ? orchestrator.getThreadBoundaryInfo(threadId)
+        : orchestrator.getThreadRecords(threadId, []).pipe(
+            Effect.map((projection): WagentBotThreadBoundaryInfo => ({
+              projectId: projection.thread.projectId,
+              ...(projection.thread.linkOrigin === undefined
+                ? {}
+                : { linkOrigin: { sessionId: projection.thread.linkOrigin.sessionId } }),
+              deletedAt:
+                projection.thread.deletedAt === null ? null : String(projection.thread.deletedAt),
+            })),
+            Effect.catchIf(isNotFoundProjectionError, () => Effect.succeed(null)),
+          );
+    return yield* readBoundary.pipe(
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterrupts(cause)) return Effect.interrupt;
+        const squashed = Cause.squash(cause);
+        if (isOrchestratorProjectionError(squashed)) {
+          return Effect.fail(squashed);
+        }
+        return Effect.fail(
+          new Orchestrator.OrchestratorProjectionError({
+            threadId,
+            cause: squashed,
+          }),
+        );
+      }),
     );
+  });
 
-  const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (threadId) =>
-    ensureProjectionTranscript(threadId).pipe(
-      Effect.andThen(orchestrator.getThreadSnapshot(threadId)),
-    );
+  const resolveEffectiveBotAccess = Effect.fnUntraced(function* (
+    botAccess: WagentBotInternalAccessScope | undefined,
+  ): Effect.fn.Return<WagentBotInternalAccessScope | undefined> {
+    if (
+      botAccess === undefined ||
+      botAccess.isDelegatedCodingThread === true ||
+      botAccess.resolveLiveAllowedProjectIds === undefined
+    ) {
+      return botAccess;
+    }
+    const liveAllowedProjectIds = yield* botAccess.resolveLiveAllowedProjectIds();
+    return {
+      ...botAccess,
+      allowedProjectIds: liveAllowedProjectIds,
+    };
+  });
+
+  const assertWagentBotReadAccess = Effect.fn(
+    "orchestrationV2.threadManagement.assertWagentBotReadAccess",
+  )(function* (threadId: ThreadId) {
+    const botAccess = yield* resolveEffectiveBotAccess(yield* WagentBotInternalAccess);
+    const boundary = yield* loadThreadBoundaryInfo(threadId);
+    if (boundary !== null && !canScopeAccessThreadShell(botAccess, { ...boundary, id: threadId })) {
+      return yield* new Orchestrator.OrchestratorProjectionError({
+        threadId,
+        cause: new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }),
+      });
+    }
+  });
+
+  const filterAccessibleThreadIds = Effect.fn(
+    "orchestrationV2.threadManagement.filterAccessibleThreadIds",
+  )(function* (threadIds: ReadonlyArray<ThreadId>) {
+    if (threadIds.length === 0) return [] as ReadonlyArray<ThreadId>;
+    const botAccess = yield* resolveEffectiveBotAccess(yield* WagentBotInternalAccess);
+    const allowed: Array<ThreadId> = [];
+    for (const threadId of threadIds) {
+      const boundary = yield* loadThreadBoundaryInfo(threadId);
+      if (boundary === null) {
+        if (botAccess === undefined) allowed.push(threadId);
+        continue;
+      }
+      if (canScopeAccessThreadShell(botAccess, { ...boundary, id: threadId })) {
+        allowed.push(threadId);
+      }
+    }
+    return allowed;
+  });
+
+  const getThreadProjection: ThreadManagementServiceShape["getThreadProjection"] = Effect.fn(
+    "ThreadManagementService.getThreadProjection",
+  )(function* (threadId) {
+    yield* assertWagentBotReadAccess(threadId);
+    yield* ensureProjectionTranscript(threadId);
+    return yield* orchestrator.getThreadProjection(threadId);
+  });
+
+  const getCheckpointContext: ThreadManagementServiceShape["getCheckpointContext"] = Effect.fn(
+    "ThreadManagementService.getCheckpointContext",
+  )(function* (threadId) {
+    yield* assertWagentBotReadAccess(threadId);
+    yield* ensureProjectionTranscript(threadId);
+    return yield* orchestrator.getCheckpointContext(threadId);
+  });
+
+  const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = Effect.fn(
+    "ThreadManagementService.getThreadSnapshot",
+  )(function* (threadId) {
+    yield* assertWagentBotReadAccess(threadId);
+    yield* ensureProjectionTranscript(threadId);
+    return yield* orchestrator.getThreadSnapshot(threadId);
+  });
   // Full-thread exports can otherwise hold every SQLite reader and stall ordinary thread opens.
   const transcriptExportPermits = yield* Semaphore.make(2);
   const getThreadTranscript = Effect.fn("orchestrationV2.threadManagement.getThreadTranscript")(
@@ -756,6 +884,7 @@ const make = Effect.gen(function* () {
       if (byteFloor > PROVIDER_SEND_TURN_MAX_FILE_BYTES) {
         return yield* new ThreadTranscriptTooLargeError({ threadId });
       }
+      yield* assertWagentBotReadAccess(threadId);
       const { projection } = yield* orchestrator.getThreadSnapshot(threadId);
       const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
       const transcript = {
@@ -781,13 +910,12 @@ const make = Effect.gen(function* () {
     },
     transcriptExportPermits.withPermits(1),
   );
-  const getThreadSnapshotWindow: ThreadManagementServiceShape["getThreadSnapshotWindow"] = (
-    threadId,
-    options,
-  ) =>
-    ensureProjectionTranscript(threadId).pipe(
-      Effect.andThen(orchestrator.getThreadSnapshotWindow(threadId, options)),
-    );
+  const getThreadSnapshotWindow: ThreadManagementServiceShape["getThreadSnapshotWindow"] =
+    Effect.fn("ThreadManagementService.getThreadSnapshotWindow")(function* (threadId, options) {
+      yield* assertWagentBotReadAccess(threadId);
+      yield* ensureProjectionTranscript(threadId);
+      return yield* orchestrator.getThreadSnapshotWindow(threadId, options);
+    });
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
@@ -844,60 +972,271 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
-    ensureCommandTranscripts(command).pipe(
-      Effect.andThen(assertDispatchTargetEnabled(command)),
-      Effect.andThen(orchestrator.dispatch(command)),
-    );
+  const assertWagentBotWriteBoundary = Effect.fn(
+    "orchestrationV2.threadManagement.assertWagentBotWriteBoundary",
+  )(function* (
+    command: OrchestrationV2ServerCommand,
+    botAccess: WagentBotInternalAccessScope | undefined,
+  ) {
+    const reject = (reason: string) =>
+      Effect.fail(
+        new Orchestrator.OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: reason,
+        }),
+      );
 
-  const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
-    input,
-    fields,
-    filter,
-  ) =>
-    ensureProjectionTranscript(input.threadId).pipe(
-      Effect.andThen(orchestrator.getThreadRecords(input.threadId, fields, filter)),
+    if (command.type === "thread.create") {
+      const originBotId = wagentBotIdFromLinkOrigin(command.linkOrigin);
+      const projectBotId = wagentBotIdFromProjectId(command.projectId);
+      const targetBotId = originBotId ?? projectBotId;
+      if (targetBotId !== undefined) {
+        if (botAccess?.botId !== targetBotId) {
+          return yield* reject(
+            `Cannot create Wagent Bot thread for '${targetBotId}' outside that Bot's execution scope.`,
+          );
+        }
+        if (botAccess.isDelegatedCodingThread === true) {
+          return yield* reject(
+            `Delegated coding worker of Wagent Bot '${targetBotId}' cannot create additional threads.`,
+          );
+        }
+        const isOwnManagedProject = command.projectId === wagentBotProjectId(targetBotId);
+        const isAllowedCrossProject =
+          !isWagentBotProjectId(command.projectId) &&
+          botAccess.allowedProjectIds?.includes(command.projectId) === true;
+        if (
+          (!isOwnManagedProject && !isAllowedCrossProject) ||
+          command.linkOrigin?.sessionId !== wagentBotLinkOriginSessionId(targetBotId)
+        ) {
+          return yield* reject(
+            `Wagent Bot '${targetBotId}' threads must carry its own linkOrigin and target either its managed project or an authorized allowedProjectIds coding project.`,
+          );
+        }
+        return { quotaBotId: targetBotId };
+      }
+      if (botAccess !== undefined) {
+        return yield* reject(
+          `Wagent Bot '${botAccess.botId}' cannot create threads outside its managed Bot project or allowedProjectIds.`,
+        );
+      }
+      return { quotaBotId: undefined };
+    }
+
+    let quotaBotId: string | undefined;
+    const threadIds = existingThreadIdsForCommand(command);
+    const targetIds =
+      threadIds.length > 0
+        ? threadIds
+        : "threadId" in command && command.threadId !== undefined
+          ? [command.threadId]
+          : [];
+    for (const threadId of targetIds) {
+      const targetThread = yield* loadThreadBoundaryInfo(threadId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new Orchestrator.OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `Failed to verify Wagent Bot write boundary for thread ${threadId}: ${cause.message}`,
+            }),
+        ),
+      );
+      if (targetThread === null) continue;
+      const targetBotId = wagentBotIdOfThreadShell(targetThread);
+      if (botAccess === undefined) {
+        if (isHiddenWagentBotThread(targetThread)) {
+          return yield* reject(
+            `Thread ${threadId} belongs to Wagent Bot '${targetBotId ?? "unknown"}' and refuses cross-thread writes.`,
+          );
+        }
+      } else if (!canScopeAccessThreadShell(botAccess, { ...targetThread, id: threadId })) {
+        return yield* reject(
+          targetBotId === undefined
+            ? `Wagent Bot '${botAccess.botId}' cannot write to non-Bot thread ${threadId}.`
+            : `Wagent Bot '${botAccess.botId}' is not authorized to write to thread ${threadId}.`,
+        );
+      }
+      if (
+        targetBotId !== undefined &&
+        (command.type === "thread.unarchive" || command.type === "delegated_task.request")
+      ) {
+        quotaBotId = targetBotId;
+      }
+    }
+    return { quotaBotId };
+  });
+
+  const enforceWagentBotActiveThreadQuota = Effect.fn(
+    "orchestrationV2.threadManagement.enforceWagentBotActiveThreadQuota",
+  )(function* (botId: string, command: OrchestrationV2ServerCommand) {
+    // Allow idempotent command replay to resolve via Orchestrator receipt semantics.
+    const alreadyAccepted = yield* hasReceipt(command.commandId).pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    if (alreadyAccepted) return;
+    const activeThreads = yield* orchestrator.listActiveThreads(undefined).pipe(
       Effect.mapError(
         (cause) =>
-          new ThreadManagementProjectionLoadError({
-            projectId: input.projectId,
-            threadId: input.threadId,
-            cause,
-          }),
-      ),
-      Effect.filterOrFail(
-        (projection) =>
-          projection.thread.projectId === input.projectId && projection.thread.deletedAt === null,
-        (_projection) =>
-          new ThreadManagementThreadNotFoundError({
-            projectId: input.projectId,
-            threadId: input.threadId,
+          new Orchestrator.OrchestratorCommandRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Failed to verify Wagent Bot '${botId}' active thread quota: ${cause.message}`,
           }),
       ),
     );
+    const botActiveCount = activeThreads.filter(
+      (thread) => wagentBotIdOfThreadShell(thread) === botId,
+    ).length;
+    if (botActiveCount >= WAGENT_BOT_MAX_ACTIVE_THREADS) {
+      return yield* new Orchestrator.OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Wagent Bot '${botId}' reached the hard limit of ${WAGENT_BOT_MAX_ACTIVE_THREADS} active threads; archive existing threads before creating another.`,
+      });
+    }
+  });
+
+  const dispatch: ThreadManagementServiceShape["dispatch"] = Effect.fn(
+    "ThreadManagementService.dispatch",
+  )(function* (command) {
+    const rawBotAccess = yield* WagentBotInternalAccess;
+    const commandBotId =
+      command.type === "thread.create"
+        ? (wagentBotIdFromLinkOrigin(command.linkOrigin) ??
+          wagentBotIdFromProjectId(command.projectId))
+        : undefined;
+    const preliminaryLockBotId = rawBotAccess?.botId ?? commandBotId;
+
+    const executeWithResolvedPolicy = Effect.gen(function* () {
+      const liveBotAccess = yield* resolveEffectiveBotAccess(rawBotAccess);
+      const { quotaBotId } = yield* assertWagentBotWriteBoundary(command, liveBotAccess);
+      const runDispatch = Effect.gen(function* () {
+        if (quotaBotId !== undefined) {
+          yield* enforceWagentBotActiveThreadQuota(quotaBotId, command);
+        }
+        yield* ensureCommandTranscripts(command);
+        yield* assertDispatchTargetEnabled(command);
+        return yield* orchestrator.dispatch(command);
+      });
+      if (preliminaryLockBotId === undefined && quotaBotId !== undefined) {
+        return yield* withWagentBotThreadCreateLock(quotaBotId, runDispatch);
+      }
+      return yield* runDispatch;
+    });
+
+    if (preliminaryLockBotId !== undefined) {
+      return yield* withWagentBotThreadCreateLock(preliminaryLockBotId, executeWithResolvedPolicy);
+    }
+    return yield* executeWithResolvedPolicy;
+  });
+
+  const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] =
+    Effect.fn("ThreadManagementService.getProjectThreadRecords")(function* (input, fields, filter) {
+      const botAccess = yield* resolveEffectiveBotAccess(yield* WagentBotInternalAccess);
+      yield* assertWagentBotReadAccess(input.threadId).pipe(
+        Effect.mapError((cause) =>
+          isNotFoundProjectionError(cause)
+            ? new ThreadManagementThreadNotFoundError({
+                projectId: input.projectId,
+                threadId: input.threadId,
+              })
+            : new ThreadManagementProjectionLoadError({
+                projectId: input.projectId,
+                threadId: input.threadId,
+                cause,
+              }),
+        ),
+      );
+      yield* ensureProjectionTranscript(input.threadId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadManagementProjectionLoadError({
+              projectId: input.projectId,
+              threadId: input.threadId,
+              cause,
+            }),
+        ),
+      );
+      const projection = yield* orchestrator.getThreadRecords(input.threadId, fields, filter).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadManagementProjectionLoadError({
+              projectId: input.projectId,
+              threadId: input.threadId,
+              cause,
+            }),
+        ),
+      );
+      if (
+        projection.thread.projectId !== input.projectId ||
+        projection.thread.deletedAt !== null ||
+        !canScopeAccessThreadShell(botAccess, projection.thread)
+      ) {
+        return yield* new ThreadManagementThreadNotFoundError({
+          projectId: input.projectId,
+          threadId: input.threadId,
+        });
+      }
+      return projection;
+    });
 
   const listProjectThreads: ThreadManagementServiceShape["listProjectThreads"] = (input) =>
-    orchestrator.listActiveThreads(input.projectId).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ThreadManagementProjectThreadsListError({
-            projectId: input.projectId,
-            cause,
-          }),
-      ),
-      Effect.map((threads) =>
-        threads
-          .filter((thread) =>
-            input.includeSubagents
-              ? thread.lineage.sideChat !== true
-              : isListedThreadLineage(thread.lineage) && !isDelegatedAppThread(thread),
-          )
-          .toSorted(
-            (left, right) =>
-              DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
-              right.id.localeCompare(left.id),
+    Effect.flatMap(WagentBotInternalAccess, (rawBotAccess) =>
+      Effect.flatMap(resolveEffectiveBotAccess(rawBotAccess), (botAccess) => {
+        // Never allow a non-Bot caller to enumerate hidden Wagent Bot threads via `input.wagentBotId`.
+        const effectiveBotId = botAccess !== undefined ? botAccess.botId : undefined;
+        if (
+          input.wagentBotId !== undefined &&
+          (botAccess === undefined || botAccess.botId !== input.wagentBotId)
+        ) {
+          return Effect.succeed([]);
+        }
+        if (botAccess?.isDelegatedCodingThread === true) {
+          return Effect.succeed([]);
+        }
+        let effectiveProjectId = input.projectId;
+        if (effectiveBotId !== undefined) {
+          if (input.projectId !== undefined) {
+            const permitted =
+              input.projectId === wagentBotProjectId(effectiveBotId) ||
+              botAccess?.allowedProjectIds?.includes(input.projectId) === true;
+            if (!permitted) {
+              return Effect.succeed([]);
+            }
+            effectiveProjectId = input.projectId;
+          } else {
+            effectiveProjectId =
+              (botAccess?.allowedProjectIds?.length ?? 0) > 0
+                ? undefined
+                : wagentBotProjectId(effectiveBotId);
+          }
+        }
+        return orchestrator.listActiveThreads(effectiveProjectId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ThreadManagementProjectThreadsListError({
+                projectId: effectiveProjectId,
+                cause,
+              }),
           ),
-      ),
+          Effect.map((threads) =>
+            threads
+              .filter((thread) => canScopeAccessThreadShell(botAccess, thread))
+              .filter((thread) =>
+                input.includeSubagents
+                  ? thread.lineage.sideChat !== true
+                  : isListedThreadLineage(thread.lineage) && !isDelegatedAppThread(thread),
+              )
+              .toSorted(
+                (left, right) =>
+                  DateTime.toEpochMillis(right.updatedAt) -
+                    DateTime.toEpochMillis(left.updatedAt) || right.id.localeCompare(left.id),
+              ),
+          ),
+        );
+      }),
     );
 
   const sendToThread: ThreadManagementServiceShape["sendToThread"] = Effect.fn(
@@ -1038,6 +1377,7 @@ const make = Effect.gen(function* () {
   const submitRunOutput: ThreadManagementServiceShape["submitRunOutput"] = Effect.fn(
     "ThreadManagementService.submitRunOutput",
   )(function* (input) {
+    yield* assertWagentBotReadAccess(input.threadId);
     const records = yield* orchestrator.getThreadRecords(input.threadId, ["runs"]);
     // A retry of a submission already taken answers for the run it went to, which a run asked for
     // a result since may have followed. Replaying the receipt ignores the command's run and value.
@@ -1046,7 +1386,7 @@ const make = Effect.gen(function* () {
       .pipe(Effect.orElseSucceed(() => Option.none()));
     const anyRun = records.runs[0];
     if (Option.isSome(receipt) && receipt.value.status === "accepted" && anyRun !== undefined) {
-      const replayed = yield* orchestrator.dispatch({
+      const replayed = yield* dispatch({
         type: "run.output.submit",
         commandId: input.commandId,
         threadId: input.threadId,
@@ -1111,6 +1451,15 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         cause,
       });
+    yield* assertWagentBotReadAccess(input.threadId).pipe(
+      Effect.mapError(
+        () =>
+          new ThreadManagementThreadNotFoundError({
+            projectId: input.projectId,
+            threadId: input.threadId,
+          }),
+      ),
+    );
     // Taken before the first read, so a run update between that read and
     // the subscription below still replays.
     const afterSequence = yield* orchestrator
@@ -1248,6 +1597,7 @@ const make = Effect.gen(function* () {
   const settleAfterRun: ThreadManagementServiceShape["settleAfterRun"] = Effect.fn(
     "orchestrationV2.threadManagement.settleAfterRun",
   )(function* (input) {
+    yield* assertWagentBotReadAccess(input.threadId);
     const requestedAt = yield* DateTime.now;
     const { run } = yield* waitForThread({ ...input, timeoutMs: SETTLE_AFTER_RUN_WAIT_MS });
     if (run?.status !== "completed") return;
@@ -1355,13 +1705,19 @@ const make = Effect.gen(function* () {
   const settleThread: ThreadManagementServiceShape["settleThread"] = Effect.fn(
     "orchestrationV2.threadManagement.settleThread",
   )(function* (input) {
+    yield* assertWagentBotReadAccess(input.threadId);
     const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
     if (shell != null && shell.activeRunId !== null) {
+      const botAccess = yield* WagentBotInternalAccess;
       yield* settleAfterRun({
         projectId: shell.projectId,
         threadId: shell.id,
         runId: shell.activeRunId,
-      }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
+      }).pipe(
+        Effect.provideService(WagentBotInternalAccess, botAccess),
+        Effect.ignoreCause({ log: true }),
+        Effect.forkIn(layerScope),
+      );
       return { settlesWhenTurnEnds: true } as const;
     }
     const result = yield* dispatch({
@@ -1395,13 +1751,13 @@ const make = Effect.gen(function* () {
       } as const;
     }
     if (explicitRun?.status === "queued") {
-      const dispatch = yield* orchestrator.dispatch({
+      const dispatched = yield* dispatch({
         type: "queued-run.cancel",
         commandId: input.commandId,
         threadId: input.threadId,
         runId: explicitRun.id,
       });
-      return { type: "interrupt_requested", run: explicitRun, dispatch } as const;
+      return { type: "interrupt_requested", run: explicitRun, dispatch: dispatched } as const;
     }
     const interruptibleRun = latestActiveRun(target);
     if (interruptibleRun === undefined) {
@@ -1419,30 +1775,37 @@ const make = Effect.gen(function* () {
         runId: input.runId,
       });
     }
-    const dispatch = yield* orchestrator.dispatch({
+    const dispatched = yield* dispatch({
       type: "run.interrupt",
       commandId: input.commandId,
       threadId: input.threadId,
       runId: interruptibleRun.id,
       ...(input.reason === undefined ? {} : { reason: input.reason }),
     });
-    return { type: "interrupt_requested", run: interruptibleRun, dispatch } as const;
+    return { type: "interrupt_requested", run: interruptibleRun, dispatch: dispatched } as const;
   });
 
   const forceStopThread: ThreadManagementServiceShape["forceStopThread"] = Effect.fn(
     "ThreadManagementService.forceStopThread",
   )(
     function* (input) {
-      // Under the thread lock no new run can be created between the check and the kill. The
-      // settlement below dispatches, which takes that lock itself, so it runs after release.
-      const { records, target, killed } = yield* threadDispatch.withLock(
+      const rawBotAccess = yield* WagentBotInternalAccess;
+      // Under the Bot + thread lock no new run can be created and no policy revocation can interleave.
+      const runLocked = threadDispatch.withLock(
         input.threadId,
         Effect.gen(function* () {
+          const botAccess = yield* resolveEffectiveBotAccess(rawBotAccess);
           const records = yield* orchestrator.getThreadRecords(input.threadId, [
             "runs",
             "providerThreads",
             "providerTurns",
           ]);
+          if (!canScopeAccessThreadShell(botAccess, records.thread)) {
+            return yield* new OrchestrationV2ForceStopThreadError({
+              threadId: input.threadId,
+              cause: "Wagent Bot thread cannot be force-stopped outside its Bot scope.",
+            });
+          }
           // The run Force stop acts on: the active one, else the latest that started. Queued
           // follow-ups never ran, so they neither count as targets nor supersede the request.
           const target =
@@ -1465,6 +1828,9 @@ const make = Effect.gen(function* () {
           return { records, target, killed };
         }),
       );
+      const { records, target, killed } = yield* rawBotAccess === undefined
+        ? runLocked
+        : withWagentBotThreadCreateLock(rawBotAccess.botId, runLocked);
       const sessionIds = new Set(
         records.providerThreads.flatMap((providerThread) =>
           providerThread.appThreadId === input.threadId && providerThread.providerSessionId !== null
@@ -1605,6 +1971,7 @@ const make = Effect.gen(function* () {
     "ThreadManagementService.stopWorkflow",
   )(
     function* (input) {
+      const botAccess = yield* resolveEffectiveBotAccess(yield* WagentBotInternalAccess);
       const records = yield* orchestrator
         .getThreadRecords(input.threadId, ["subagents", "runs", "providerThreads"])
         .pipe(
@@ -1613,7 +1980,10 @@ const make = Effect.gen(function* () {
               new OrchestrationV2StopWorkflowError({ ...input, reason: "unavailable", cause }),
           ),
         );
-      if (records.thread.deletedAt !== null) {
+      if (
+        records.thread.deletedAt !== null ||
+        !canScopeAccessThreadShell(botAccess, records.thread)
+      ) {
         return yield* new OrchestrationV2StopWorkflowError({ ...input, reason: "unavailable" });
       }
       // Check mode limits under the lock so users cannot raise modes between validation and Stop.
@@ -1690,6 +2060,7 @@ const make = Effect.gen(function* () {
   const awaitBackgroundTasks: ThreadManagementServiceShape["awaitBackgroundTasks"] = Effect.fn(
     "ThreadManagementService.awaitBackgroundTasks",
   )(function* (input) {
+    const botAccess = yield* resolveEffectiveBotAccess(yield* WagentBotInternalAccess);
     const unavailable = (cause?: unknown) =>
       new ThreadManagementBackgroundWaitError({
         threadId: input.threadId,
@@ -1699,6 +2070,9 @@ const make = Effect.gen(function* () {
     const records = yield* orchestrator
       .getThreadRecords(input.threadId, ["providerThreads"])
       .pipe(Effect.mapError(unavailable));
+    if (!canScopeAccessThreadShell(botAccess, records.thread)) {
+      return yield* unavailable("Wagent Bot thread is isolated.");
+    }
     const providerThread = records.providerThreads.find(
       (candidate) =>
         candidate.id === records.thread.activeProviderThreadId &&
@@ -1797,6 +2171,7 @@ const make = Effect.gen(function* () {
   const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
     "ThreadManagementService.stopDelegatedTasks",
   )(function* (input) {
+    yield* assertWagentBotReadAccess(input.threadId);
     const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -1898,66 +2273,65 @@ const make = Effect.gen(function* () {
     ensureLegacyTranscript,
     searchThreadStream: (input) =>
       Stream.unwrap(
-        ensureProjectionTranscript(input.threadId).pipe(
+        assertWagentBotReadAccess(input.threadId).pipe(
+          Effect.andThen(ensureProjectionTranscript(input.threadId)),
           Effect.as(orchestrator.searchThreadStream(input)),
         ),
       ),
-    searchThread: Effect.fn("ThreadManagementService.searchThread")(function (input) {
-      return ensureProjectionTranscript(input.threadId).pipe(
-        Effect.andThen(orchestrator.searchThread(input)),
-      );
+    searchThread: Effect.fn("ThreadManagementService.searchThread")(function* (input) {
+      yield* assertWagentBotReadAccess(input.threadId);
+      yield* ensureProjectionTranscript(input.threadId);
+      return yield* orchestrator.searchThread(input);
     }),
     dispatch,
     getThreadHistoryPage: Effect.fn("ThreadManagementService.getThreadHistoryPage")(
-      function (threadId, cursor, throughEntryId, conversationOnly, workMode) {
-        return ensureProjectionTranscript(threadId).pipe(
-          Effect.andThen(
-            orchestrator.getThreadHistoryPage(
-              threadId,
-              cursor,
-              throughEntryId,
-              conversationOnly,
-              workMode,
-            ),
-          ),
+      function* (threadId, cursor, throughEntryId, conversationOnly, workMode) {
+        yield* assertWagentBotReadAccess(threadId);
+        yield* ensureProjectionTranscript(threadId);
+        return yield* orchestrator.getThreadHistoryPage(
+          threadId,
+          cursor,
+          throughEntryId,
+          conversationOnly,
+          workMode,
         );
       },
     ),
     getTimelinePage: Effect.fn("ThreadManagementService.getTimelinePage")(
-      function (threadId, options) {
-        return ensureProjectionTranscript(threadId).pipe(
-          Effect.andThen(orchestrator.getTimelinePage(threadId, options)),
-        );
+      function* (threadId, options) {
+        yield* assertWagentBotReadAccess(threadId);
+        yield* ensureProjectionTranscript(threadId);
+        return yield* orchestrator.getTimelinePage(threadId, options);
       },
     ),
-    getMessageCount: Effect.fn("ThreadManagementService.getMessageCount")(function (threadId) {
-      return ensureProjectionTranscript(threadId).pipe(
-        Effect.andThen(orchestrator.getMessageCount(threadId)),
-      );
+    getMessageCount: Effect.fn("ThreadManagementService.getMessageCount")(function* (threadId) {
+      yield* assertWagentBotReadAccess(threadId);
+      yield* ensureProjectionTranscript(threadId);
+      return yield* orchestrator.getMessageCount(threadId);
     }),
-    getRunCount: Effect.fn("ThreadManagementService.getRunCount")(function (threadId) {
-      return ensureProjectionTranscript(threadId).pipe(
-        Effect.andThen(orchestrator.getRunCount(threadId)),
-      );
+    getRunCount: Effect.fn("ThreadManagementService.getRunCount")(function* (threadId) {
+      yield* assertWagentBotReadAccess(threadId);
+      yield* ensureProjectionTranscript(threadId);
+      return yield* orchestrator.getRunCount(threadId);
     }),
     getMessagesById: Effect.fn("ThreadManagementService.getMessagesById")(
-      function (threadId, messageIds) {
-        return ensureProjectionTranscript(threadId).pipe(
-          Effect.andThen(orchestrator.getMessagesById(threadId, messageIds)),
-        );
+      function* (threadId, messageIds) {
+        yield* assertWagentBotReadAccess(threadId);
+        yield* ensureProjectionTranscript(threadId);
+        return yield* orchestrator.getMessagesById(threadId, messageIds);
       },
     ),
-    getTurnItem: Effect.fn("ThreadManagementService.getTurnItem")(function (input) {
-      return ensureProjectionTranscript(input.threadId).pipe(
-        Effect.andThen(orchestrator.getTurnItem(input)),
-        Effect.map((item) => ({ item: item === null ? null : projectTurnItemForDetail(item) })),
-      );
+    getTurnItem: Effect.fn("ThreadManagementService.getTurnItem")(function* (input) {
+      yield* assertWagentBotReadAccess(input.threadId);
+      yield* ensureProjectionTranscript(input.threadId);
+      const item = yield* orchestrator.getTurnItem(input);
+      return { item: item === null ? null : projectTurnItemForDetail(item) };
     }),
     getThreadRecords: Effect.fn("ThreadManagementService.getThreadRecords")(
-      function (threadId, fields, filter) {
-        return ensureProjectionTranscript(threadId).pipe(
-          Effect.andThen(orchestrator.getThreadRecords(threadId, fields, filter)),
-        );
+      function* (threadId, fields, filter) {
+        yield* assertWagentBotReadAccess(threadId);
+        yield* ensureProjectionTranscript(threadId);
+        return yield* orchestrator.getThreadRecords(threadId, fields, filter);
       },
     ),
     getThreadProjection,
@@ -1967,22 +2341,63 @@ const make = Effect.gen(function* () {
     getThreadSnapshotWindow,
     getProjectThreadRecords,
     getAgentAwarenessSnapshot: orchestrator.getAgentAwarenessSnapshot,
-    getShellSnapshot: orchestrator.getShellSnapshot,
+    getShellSnapshot: Effect.fn("ThreadManagementService.getShellSnapshot")(function* (options) {
+      const botAccess = yield* resolveEffectiveBotAccess(yield* WagentBotInternalAccess);
+      const allowShellInspection = yield* WagentBotShellStreamInspection;
+      const snapshot = yield* orchestrator.getShellSnapshot(options);
+      if (allowShellInspection) {
+        return snapshot;
+      }
+      return {
+        ...snapshot,
+        threads: snapshot.threads.filter((thread) => canScopeAccessThreadShell(botAccess, thread)),
+        archivedThreads: snapshot.archivedThreads.filter((thread) =>
+          canScopeAccessThreadShell(botAccess, thread),
+        ),
+      };
+    }),
     listActiveSubagentThreadIds: orchestrator.listActiveSubagentThreadIds,
     countThreads: orchestrator.countThreads,
     listActiveShellIndex: orchestrator.listActiveShellIndex,
     listOlderSettledThreads: orchestrator.listOlderSettledThreads,
-    readShellSnapshot: orchestrator.readShellSnapshot,
+    readShellSnapshot: Effect.fn("ThreadManagementService.readShellSnapshot")(function* (options) {
+      const botAccess = yield* resolveEffectiveBotAccess(yield* WagentBotInternalAccess);
+      const readInner = yield* orchestrator.readShellSnapshot(options);
+      return readInner.pipe(
+        Effect.map((snapshot) => ({
+          ...snapshot,
+          threads: snapshot.threads.filter((thread) =>
+            canScopeAccessThreadShell(botAccess, thread),
+          ),
+          archivedThreads: snapshot.archivedThreads.filter((thread) =>
+            canScopeAccessThreadShell(botAccess, thread),
+          ),
+        })),
+      );
+    }),
     getThreadShell: orchestrator.getThreadShell,
+    getThreadBoundaryInfo: loadThreadBoundaryInfo,
     listAppOwnedChildThreadIds: Effect.fn("ThreadManagementService.listAppOwnedChildThreadIds")(
-      function (threadId) {
-        return ensureProjectionTranscript(threadId).pipe(
-          Effect.andThen(orchestrator.listAppOwnedChildThreadIds(threadId)),
-        );
+      function* (threadId) {
+        yield* assertWagentBotReadAccess(threadId);
+        yield* ensureProjectionTranscript(threadId);
+        return yield* orchestrator.listAppOwnedChildThreadIds(threadId);
       },
     ),
-    getThreadTitles: orchestrator.getThreadTitles,
-    getThreadLinkMetadata: orchestrator.getThreadLinkMetadata,
+    getThreadTitles: Effect.fn("ThreadManagementService.getThreadTitles")(function* (threadIds) {
+      const allowed = yield* filterAccessibleThreadIds(threadIds);
+      if (allowed.length === 0) return {} as Record<ThreadId, string>;
+      return yield* orchestrator.getThreadTitles(allowed);
+    }),
+    getThreadLinkMetadata: Effect.fn("ThreadManagementService.getThreadLinkMetadata")(
+      function* (threadIds) {
+        const allowed = yield* filterAccessibleThreadIds(threadIds);
+        if (allowed.length === 0) {
+          return {} as Record<ThreadId, OrchestrationV2ThreadLinkMetadata>;
+        }
+        return yield* orchestrator.getThreadLinkMetadata(allowed);
+      },
+    ),
     listProjectThreads,
     sendToThread,
     submitRunOutput,
@@ -1997,12 +2412,34 @@ const make = Effect.gen(function* () {
     stopWorkflow,
     forceStopThread,
     awaitBackgroundTasks,
-    getThreadEventSequence: orchestrator.getThreadEventSequence,
-    recoverDelegatedTask: orchestrator.recoverDelegatedTask,
-    cancelDelegatedTask: orchestrator.cancelDelegatedTask,
+    getThreadEventSequence: Effect.fn("ThreadManagementService.getThreadEventSequence")(
+      function* (threadId) {
+        yield* assertWagentBotReadAccess(threadId);
+        return yield* orchestrator.getThreadEventSequence(threadId);
+      },
+    ),
+    recoverDelegatedTask: Effect.fn("ThreadManagementService.recoverDelegatedTask")(
+      function* (threadId, options) {
+        yield* assertWagentBotReadAccess(threadId);
+        return yield* orchestrator.recoverDelegatedTask(threadId, options);
+      },
+    ),
+    cancelDelegatedTask: Effect.fn("ThreadManagementService.cancelDelegatedTask")(
+      function* (input) {
+        yield* assertWagentBotReadAccess(input.parentThreadId);
+        return yield* orchestrator.cancelDelegatedTask(input);
+      },
+    ),
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
     streamStoredEvents: orchestrator.streamStoredEvents,
-    streamStoredEventsFrom: orchestrator.streamStoredEventsFrom,
+    streamStoredEventsFrom: (input) =>
+      input?.threadId === undefined
+        ? orchestrator.streamStoredEventsFrom(input)
+        : Stream.unwrap(
+            assertWagentBotReadAccess(input.threadId).pipe(
+              Effect.as(orchestrator.streamStoredEventsFrom(input)),
+            ),
+          ),
     streamDomainEvents: orchestrator.streamDomainEvents,
   });
 });

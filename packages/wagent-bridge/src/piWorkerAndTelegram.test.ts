@@ -327,6 +327,7 @@ export async function createAgentSession(opts) {
     const root = await makeTempDir("t3-wagent-tg-approval-");
     const sentMessages: Array<{ chatId: number; text: string; callbackData?: string }> = [];
     let approvalCallbackData: string | null = null;
+    let approvalMessageId: number | null = null;
     let resolveCallbackDelivered!: () => void;
     const callbackReady = new Promise<void>((resolve) => {
       resolveCallbackDelivered = resolve;
@@ -376,6 +377,10 @@ export async function createAgentSession(opts) {
                 id: "cb-1",
                 from: { id: 1001 },
                 data: approvalCallbackData!,
+                message: {
+                  message_id: approvalMessageId!,
+                  chat: { id: 1001, type: "private" },
+                },
               },
             },
           ];
@@ -388,11 +393,13 @@ export async function createAgentSession(opts) {
       async sendMessage(chatId, text, options) {
         const cb = options?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data;
         sentMessages.push({ chatId, text, ...(cb ? { callbackData: cb } : {}) });
+        const msgId = sentMessages.length + 100;
         if (cb) {
           approvalCallbackData = cb;
+          approvalMessageId = msgId;
           resolveCallbackDelivered();
         }
-        return { message_id: sentMessages.length + 100, chat: { id: chatId } };
+        return { message_id: msgId, chat: { id: chatId } };
       },
       async editMessageText() {},
       async deleteMessage() {},

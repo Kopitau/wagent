@@ -3,6 +3,7 @@ import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/con
 import * as NodeCrypto from "node:crypto";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -35,6 +36,7 @@ import {
   type AuthAccessStreamEvent,
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
+  AuthSettingsWriteScope,
   type AuthEnvironmentScope,
   ProviderDriverKind,
   type ScheduledTaskListResult,
@@ -66,7 +68,9 @@ import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
+  OrchestrationV2CommandOutputError,
   OrchestrationV2DispatchCommandError,
+  OrchestrationV2GetNativeChildWorkError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ThreadLaunchError,
@@ -84,6 +88,8 @@ import {
   ProjectSearchContentsError,
   ProjectSearchEntriesError,
   ProjectWriteFileError,
+  WagentUnavailableError,
+  WagentValidationError,
   ProjectMutationError,
   ProviderUploadFeedbackError,
   ProviderSetupError,
@@ -143,6 +149,7 @@ import {
   coalesceShellApplicationEvents,
   composeShellStreamWithEnrichment,
   dedupeShellEnrichment,
+  isVisibleShellStreamItem,
   loadOlderSettledThreadsPage,
   loadShellSnapshotParts,
   shellStreamItemFromEnrichmentRefresh,
@@ -157,6 +164,11 @@ import {
   toShellApplicationEvent,
   type ShellApplicationEvent,
 } from "./orchestration-v2/ShellStream.ts";
+import {
+  isHiddenWagentBotProject,
+  isHiddenWagentBotThread,
+  WagentBotShellStreamInspection,
+} from "./orchestration-v2/WagentBotAccess.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./orchestration-v2/ProjectionStore.ts";
 import {
   coalesceLiveUpdatedEvents,
@@ -268,6 +280,7 @@ import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as LibraryService from "./library/LibraryService.ts";
 import * as IntelService from "./intel/IntelService.ts";
+import * as WagentRoutineService from "./wagent/WagentRoutineService.ts";
 import * as WagentService from "./wagent/WagentService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
@@ -946,6 +959,35 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.thread_id": input.threadId,
     });
+    const readBoundaryForAccess: Effect.Effect<
+      {
+        readonly projectId?: string | null | undefined;
+        readonly linkOrigin?: { readonly sessionId: string } | null | undefined;
+      } | null,
+      Orchestrator.OrchestratorV2Error
+    > =
+      typeof threadManagement.getThreadBoundaryInfo === "function"
+        ? threadManagement.getThreadBoundaryInfo(input.threadId)
+        : threadManagement.getThreadShell(input.threadId);
+    const boundaryForAccess = yield* readBoundaryForAccess.pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterrupts(cause)
+          ? Effect.interrupt
+          : Effect.fail(
+              new OrchestrationV2GetThreadProjectionError({
+                threadId: input.threadId,
+                message: `Failed to verify access for orchestration V2 thread ${input.threadId}`,
+                cause: Cause.squash(cause),
+              }),
+            ),
+      ),
+    );
+    if (boundaryForAccess !== null && isHiddenWagentBotThread(boundaryForAccess)) {
+      return yield* new OrchestrationV2GetThreadProjectionError({
+        threadId: input.threadId,
+        message: `Thread ${input.threadId} was not found`,
+      });
+    }
     yield* threadManagement.ensureLegacyTranscript(input.threadId).pipe(
       Effect.mapError(
         (cause) =>
@@ -1178,13 +1220,17 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projectService = yield* ProjectService.ProjectService;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
     let subagentThreadIds = new Set<string>();
+    const hiddenBotThreadIds = new Set<string>();
     const filterSubagentTranscript = (stored: ApplicationStoredEvent) =>
-      shouldPublishShellApplicationEvent(stored, subagentThreadIds);
+      shouldPublishShellApplicationEvent(stored, subagentThreadIds, hiddenBotThreadIds);
 
     const enrichmentChanges = yield* projectEnrichment.subscribeChanges;
     const loadProjectMetadataSnapshot = Effect.fn("ws.orchestrationV2.loadProjectMetadataSnapshot")(
       function* (snapshotSequence: number) {
-        const enriched = yield* enrichProjectShells(yield* projects.listShells());
+        const visibleProjects = (yield* projects.listShells()).filter(
+          (project) => !isHiddenWagentBotProject(project),
+        );
+        const enriched = yield* enrichProjectShells(visibleProjects);
         return {
           snapshot: {
             schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
@@ -1258,9 +1304,10 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       // A failed batch can't name its thread, so the scalar reads below report which one is bad.
       const batch =
         threadIds.length > 1
-          ? yield* threadManagement
-              .getShellSnapshot({ threadIds })
-              .pipe(Effect.orElseSucceed(() => null))
+          ? yield* threadManagement.getShellSnapshot({ threadIds }).pipe(
+              Effect.provideService(WagentBotShellStreamInspection, true),
+              Effect.orElseSucceed(() => null),
+            )
           : null;
       const batchedShells =
         batch === null
@@ -1270,7 +1317,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
                 (shell) => [shell.id, shell] as const,
               ),
             );
-      return yield* Effect.forEach(
+      const rawItems = yield* Effect.forEach(
         coalesced,
         (stored) =>
           Effect.gen(function* () {
@@ -1278,13 +1325,47 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               return yield* projectItem(stored);
             }
             const threadId = stored.event.threadId;
+            if (stored.event.isHiddenBot === true) {
+              hiddenBotThreadIds.add(threadId);
+              return null;
+            }
             const shell =
               batchedShells === null
                 ? yield* threadManagement.getThreadShell(threadId)
                 : (batchedShells.get(threadId) ?? null);
+            if (shell !== null && isHiddenWagentBotThread(shell)) {
+              hiddenBotThreadIds.add(threadId);
+              return null;
+            }
+            if (shell === null) {
+              if (hiddenBotThreadIds.has(threadId)) {
+                return null;
+              }
+              if (typeof threadManagement.getThreadBoundaryInfo === "function") {
+                const boundary = yield* threadManagement
+                  .getThreadBoundaryInfo(threadId)
+                  .pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterrupts(cause)
+                        ? Effect.interrupt
+                        : Effect.succeed("error" as const),
+                    ),
+                  );
+                if (boundary === "error") {
+                  return null;
+                }
+                if (boundary !== null && isHiddenWagentBotThread(boundary)) {
+                  hiddenBotThreadIds.add(threadId);
+                  return null;
+                }
+              }
+            }
             return shellStreamItemFromThreadShell({ stored, shell });
           }),
         { concurrency: 8 },
+      );
+      return rawItems.filter(
+        (item): item is NonNullable<typeof item> => item !== null && isVisibleShellStreamItem(item),
       );
     });
 
@@ -1320,7 +1401,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           );
           const snapshotSequence = yield* applicationEvents.latestApplicationSequence;
           const changedProjects = (yield* projects.listShells()).flatMap((project) =>
-            identities.has(project.workspaceRoot)
+            !isHiddenWagentBotProject(project) && identities.has(project.workspaceRoot)
               ? [{ ...project, repositoryIdentity: identities.get(project.workspaceRoot) ?? null }]
               : [],
           );
@@ -1521,6 +1602,9 @@ export const layerWsRpc = (
       const library = yield* LibraryService.LibraryService;
       const intel = yield* IntelService.IntelService;
       const wagent = yield* WagentService.WagentService;
+      const wagentRoutinesOpt = yield* Effect.serviceOption(
+        WagentRoutineService.WagentRoutineService,
+      );
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
       const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
       const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
@@ -2027,6 +2111,34 @@ export const layerWsRpc = (
         return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
       });
 
+      const loadThreadBoundaryForWs = Effect.fn("ws.loadThreadBoundaryForWs")(function* (
+        threadId: ThreadId,
+      ) {
+        const readBoundary: Effect.Effect<
+          {
+            readonly projectId?: string | null | undefined;
+            readonly linkOrigin?: { readonly sessionId: string } | null | undefined;
+          } | null,
+          Orchestrator.OrchestratorV2Error
+        > =
+          typeof threadManagement.getThreadBoundaryInfo === "function"
+            ? threadManagement.getThreadBoundaryInfo(threadId)
+            : threadManagement.getThreadShell(threadId);
+        return yield* readBoundary.pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed("error" as const),
+          ),
+        );
+      });
+
+      const isHiddenBotThreadById = Effect.fn("ws.isHiddenBotThreadById")(function* (
+        threadId: ThreadId,
+      ) {
+        const boundary = yield* loadThreadBoundaryForWs(threadId);
+        if (boundary === "error") return true;
+        return boundary !== null && isHiddenWagentBotThread(boundary);
+      });
+
       const handlers = ServerWsRpcGroup.of({
         [WS_METHODS.issuesList]: (input) => issues.list(input),
         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
@@ -2103,7 +2215,18 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: (input) =>
           readWorkflowScript({ scriptPath: input.scriptPath }),
         [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: (input) =>
-          nativeChildWork.getNativeChildWork(input),
+          isHiddenBotThreadById(input.threadId).pipe(
+            Effect.flatMap((hidden) =>
+              hidden
+                ? Effect.fail(
+                    new OrchestrationV2GetNativeChildWorkError({
+                      threadId: input.threadId,
+                      cause: "Wagent Bot thread is isolated.",
+                    }),
+                  )
+                : nativeChildWork.getNativeChildWork(input),
+            ),
+          ),
         [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: (input) =>
           threadManagement.getTurnItem(input).pipe(
             Effect.mapError(
@@ -2116,23 +2239,43 @@ export const layerWsRpc = (
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getTurnDiff]: (input) =>
-          checkpointDiffQuery.getTurnDiff(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestrationGetTurnDiffError({
-                  message: "Failed to load turn diff",
-                  cause,
-                }),
+          isHiddenBotThreadById(input.threadId).pipe(
+            Effect.flatMap((hidden) =>
+              hidden
+                ? Effect.fail(
+                    new OrchestrationGetTurnDiffError({
+                      message: "Thread not found",
+                    }),
+                  )
+                : checkpointDiffQuery.getTurnDiff(input).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestrationGetTurnDiffError({
+                          message: "Failed to load turn diff",
+                          cause,
+                        }),
+                    ),
+                  ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff]: (input) =>
-          checkpointDiffQuery.getFullThreadDiff(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestrationGetFullThreadDiffError({
-                  message: "Failed to load full thread diff",
-                  cause,
-                }),
+          isHiddenBotThreadById(input.threadId).pipe(
+            Effect.flatMap((hidden) =>
+              hidden
+                ? Effect.fail(
+                    new OrchestrationGetFullThreadDiffError({
+                      message: "Thread not found",
+                    }),
+                  )
+                : checkpointDiffQuery.getFullThreadDiff(input).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestrationGetFullThreadDiffError({
+                          message: "Failed to load full thread diff",
+                          cause,
+                        }),
+                    ),
+                  ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.searchThread]: (input) =>
@@ -2239,141 +2382,149 @@ export const layerWsRpc = (
             "orchestration_v2.project_id": input.projectId,
           }).pipe(
             Effect.andThen(
-              startup
-                .enqueueCommand(
-                  threadLaunch
-                    .checkWorktreeBase({
+              isHiddenWagentBotProject({ id: input.projectId })
+                ? Effect.fail(
+                    new OrchestrationV2ThreadLaunchError({
                       commandId: input.commandId,
                       projectId: input.projectId,
-                      workspaceStrategy: input.workspaceStrategy,
-                    })
-                    .pipe(
-                      Effect.andThen(
-                        ThreadMessageIntake.launchThread({
+                      message: "Cannot launch threads in a Wagent Bot managed project.",
+                    }),
+                  )
+                : startup
+                    .enqueueCommand(
+                      threadLaunch
+                        .checkWorktreeBase({
                           commandId: input.commandId,
-                          ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
-                          ...(input.reuseExistingThread === undefined
-                            ? {}
-                            : { reuseExistingThread: input.reuseExistingThread }),
                           projectId: input.projectId,
-                          title: input.title,
-                          ...(input.generateTitle === undefined
-                            ? {}
-                            : { generateTitle: input.generateTitle }),
-                          modelSelection: input.modelSelection,
-                          runtimeMode: input.runtimeMode,
-                          interactionMode: input.interactionMode,
                           workspaceStrategy: input.workspaceStrategy,
-                          ...(input.initialMessage === undefined
-                            ? {}
-                            : {
-                                initialMessage: {
-                                  ...(input.initialMessage.messageId === undefined
-                                    ? {}
-                                    : { messageId: input.initialMessage.messageId }),
-                                  text: input.initialMessage.text,
-                                  attachments: input.initialMessage.attachments,
-                                  ...(input.initialMessage.context === undefined
-                                    ? {}
-                                    : { context: input.initialMessage.context }),
-                                },
-                              }),
-                          createdBy: "user",
-                          creationSource: input.creationSource ?? "web",
-                        }),
-                      ),
-                      Effect.provide(intakeContext),
-                    ),
-                )
-                .pipe(
-                  // A resumed launch is a retry of one already counted.
-                  Effect.tap((result) =>
-                    result.resumed
-                      ? Effect.void
-                      : analytics
-                          .record("client.thread.started", {
-                            ...originProps,
-                            workspaceStrategy: input.workspaceStrategy.type,
-                          })
-                          .pipe(
-                            Effect.andThen(
-                              input.initialMessage === undefined
-                                ? Effect.void
-                                : analytics.record("client.turn.requested", originProps),
-                            ),
-                            Effect.ignore,
+                        })
+                        .pipe(
+                          Effect.andThen(
+                            ThreadMessageIntake.launchThread({
+                              commandId: input.commandId,
+                              ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
+                              ...(input.reuseExistingThread === undefined
+                                ? {}
+                                : { reuseExistingThread: input.reuseExistingThread }),
+                              projectId: input.projectId,
+                              title: input.title,
+                              ...(input.generateTitle === undefined
+                                ? {}
+                                : { generateTitle: input.generateTitle }),
+                              modelSelection: input.modelSelection,
+                              runtimeMode: input.runtimeMode,
+                              interactionMode: input.interactionMode,
+                              workspaceStrategy: input.workspaceStrategy,
+                              ...(input.initialMessage === undefined
+                                ? {}
+                                : {
+                                    initialMessage: {
+                                      ...(input.initialMessage.messageId === undefined
+                                        ? {}
+                                        : { messageId: input.initialMessage.messageId }),
+                                      text: input.initialMessage.text,
+                                      attachments: input.initialMessage.attachments,
+                                      ...(input.initialMessage.context === undefined
+                                        ? {}
+                                        : { context: input.initialMessage.context }),
+                                    },
+                                  }),
+                              createdBy: "user",
+                              creationSource: input.creationSource ?? "web",
+                            }),
                           ),
-                  ),
-                  Effect.map((result) => ({
-                    ...result,
-                    projection: projectThreadProjectionForWire(result.projection),
-                  })),
-                  Effect.catchTags({
-                    AttachmentClaimError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
+                          Effect.provide(intakeContext),
+                        ),
+                    )
+                    .pipe(
+                      // A resumed launch is a retry of one already counted.
+                      Effect.tap((result) =>
+                        result.resumed
+                          ? Effect.void
+                          : analytics
+                              .record("client.thread.started", {
+                                ...originProps,
+                                workspaceStrategy: input.workspaceStrategy.type,
+                              })
+                              .pipe(
+                                Effect.andThen(
+                                  input.initialMessage === undefined
+                                    ? Effect.void
+                                    : analytics.record("client.turn.requested", originProps),
+                                ),
+                                Effect.ignore,
+                              ),
+                      ),
+                      Effect.map((result) => ({
+                        ...result,
+                        projection: projectThreadProjectionForWire(result.projection),
+                      })),
+                      Effect.catchTags({
+                        AttachmentClaimError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: "Failed to launch thread",
+                            cause,
+                          }),
+                        ServerRuntimeStartupError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: "Failed to launch thread",
+                            cause,
+                          }),
+                        ThreadManagementProviderInstanceDisabledError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchBaseRefError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchBranchExistsError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchBranchConflictError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchNotRepositoryError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        TaskFolderError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
                       }),
-                    ThreadLaunchError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: "Failed to launch thread",
-                        cause,
-                      }),
-                    ServerRuntimeStartupError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: "Failed to launch thread",
-                        cause,
-                      }),
-                    ThreadManagementProviderInstanceDisabledError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchBaseRefError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchBranchExistsError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchBranchConflictError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchNotRepositoryError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    TaskFolderError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                  }),
-                ),
+                    ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
@@ -2381,18 +2532,47 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-              Effect.andThen(threadViewers.view(input.threadId)),
-              Effect.andThen(subscribeOrchestrationV2Thread(input)),
+              Effect.andThen(isHiddenBotThreadById(input.threadId)),
+              Effect.flatMap((hidden) =>
+                hidden
+                  ? Effect.fail(
+                      new OrchestrationV2GetThreadProjectionError({
+                        threadId: input.threadId,
+                        message: `Thread ${input.threadId} was not found`,
+                      }),
+                    )
+                  : threadViewers
+                      .view(input.threadId)
+                      .pipe(Effect.andThen(subscribeOrchestrationV2Thread(input))),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-              Effect.as(commandOutputHub.subscribe(input)),
+              Effect.andThen(loadThreadBoundaryForWs(input.threadId)),
+              Effect.flatMap((boundary) =>
+                boundary === "error" || boundary === null || isHiddenWagentBotThread(boundary)
+                  ? Effect.fail(
+                      new OrchestrationV2CommandOutputError({
+                        threadId: input.threadId,
+                        message: `Thread ${input.threadId} was not found`,
+                      }),
+                    )
+                  : Effect.succeed(commandOutputHub.subscribe(input)),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: (input) =>
-          providerSessionManager.subscribePromptSuggestion(input.threadId),
+          Stream.unwrap(
+            isHiddenBotThreadById(input.threadId).pipe(
+              Effect.map((hidden) =>
+                hidden
+                  ? Stream.empty
+                  : providerSessionManager.subscribePromptSuggestion(input.threadId),
+              ),
+            ),
+          ),
         [WS_METHODS.workflowsSubscribe]: (_input) => workflows.watch,
         [WS_METHODS.workflowsCounts]: (_input) => workflows.counts,
         [WS_METHODS.workflowsGet]: (input) =>
@@ -3204,7 +3384,13 @@ export const layerWsRpc = (
         [WS_METHODS.intelRollbackProfile]: (input) => intel.rollbackProfile(input),
         [WS_METHODS.intelUpdateItemState]: (input) => intel.updateItemState(input),
         [WS_METHODS.intelOpenInDeepRead]: (input) => intel.openInDeepRead(input),
-        [WS_METHODS.wagentStatus]: () => wagent.status,
+        [WS_METHODS.wagentStatus]: () =>
+          wagent.getStatus({
+            redactImIdentifiers: !(
+              currentSession.scopes.includes(AuthSettingsWriteScope) &&
+              currentSession.scopes.includes(AuthProvidersManageScope)
+            ),
+          }),
         [WS_METHODS.wagentSend]: (input) => wagent.send(input, { source: "ui" }),
         [WS_METHODS.wagentAbort]: (input) => wagent.abort(input),
         [WS_METHODS.wagentNewSession]: () => wagent.newSession,
@@ -3212,7 +3398,94 @@ export const layerWsRpc = (
         [WS_METHODS.wagentImportExportToLibrary]: (input) => wagent.importExportToLibrary(input),
         [WS_METHODS.wagentConvertToDoc]: (input) => wagent.convertToDoc(input),
         [WS_METHODS.wagentUpdateConfig]: (input) => wagent.updateConfig(input),
-        [WS_METHODS.subscribeWagentEvents]: () => WagentService.eventsStream(wagent),
+        [WS_METHODS.wagentBotsQuery]: (input) => {
+          const redactImIdentifiers = !(
+            currentSession.scopes.includes(AuthSettingsWriteScope) &&
+            currentSession.scopes.includes(AuthProvidersManageScope)
+          );
+          if (input.action === "listRoutines") {
+            if (redactImIdentifiers) {
+              return Effect.fail(
+                new WagentValidationError({
+                  reason: "Reading private bot routines requires Owner settings scope.",
+                }),
+              );
+            }
+            if (Option.isNone(wagentRoutinesOpt)) {
+              return Effect.fail(
+                new WagentUnavailableError({
+                  reason: "WagentRoutineService is unavailable.",
+                }),
+              );
+            }
+            return wagentRoutinesOpt.value
+              .listRoutines({ botId: input.botId })
+              .pipe(Effect.map((res) => ({ action: "listRoutines" as const, ...res })));
+          }
+          return wagent.botsQuery(input, { redactImIdentifiers });
+        },
+        [WS_METHODS.wagentBotsMutate]: (input) => {
+          if (
+            input.action === "upsertRoutine" ||
+            input.action === "deleteRoutine" ||
+            input.action === "runRoutineNow" ||
+            input.action === "rotateRoutineWebhookToken"
+          ) {
+            if (Option.isNone(wagentRoutinesOpt)) {
+              return Effect.fail(
+                new WagentUnavailableError({
+                  reason: "WagentRoutineService is unavailable.",
+                }),
+              );
+            }
+            const routines = wagentRoutinesOpt.value;
+            switch (input.action) {
+              case "upsertRoutine":
+                return routines
+                  .upsertRoutine({
+                    expectedRevision: input.expectedRevision,
+                    routine: input.routine,
+                  })
+                  .pipe(Effect.map((res) => ({ action: "upsertRoutine" as const, ...res })));
+              case "deleteRoutine":
+                return routines
+                  .deleteRoutine({
+                    expectedRevision: input.expectedRevision,
+                    routineId: input.routineId,
+                  })
+                  .pipe(Effect.map((res) => ({ action: "deleteRoutine" as const, ...res })));
+              case "runRoutineNow":
+                return routines
+                  .runRoutineNow({ routineId: input.routineId })
+                  .pipe(Effect.map((run) => ({ action: "runRoutineNow" as const, run })));
+              case "rotateRoutineWebhookToken":
+                return routines
+                  .rotateRoutineWebhookToken({
+                    expectedRevision: input.expectedRevision,
+                    routineId: input.routineId,
+                  })
+                  .pipe(
+                    Effect.map((res) => ({ action: "rotateRoutineWebhookToken" as const, ...res })),
+                  );
+            }
+          }
+          return wagent.botsMutate(input);
+        },
+        [WS_METHODS.wagentAnswerInteraction]: (input) => wagent.answerInteraction(input),
+        [WS_METHODS.subscribeWagentEvents]: () =>
+          WagentService.eventsStream(wagent, {
+            redactImIdentifiers: !(
+              currentSession.scopes.includes(AuthSettingsWriteScope) &&
+              currentSession.scopes.includes(AuthProvidersManageScope)
+            ),
+          }),
+        [WS_METHODS.subscribeWagentBotEvents]: () =>
+          WagentService.botEventsStream(wagent, {
+            redactImIdentifiers: !(
+              currentSession.scopes.includes(AuthSettingsWriteScope) &&
+              currentSession.scopes.includes(AuthProvidersManageScope)
+            ),
+          }),
         [WS_METHODS.shellOpenInEditor]: (input) => externalLauncher.launchEditor(input),
         [WS_METHODS.filesystemGetMetadata]: (input) => workspaceFileSystem.getMetadata(input),
         [WS_METHODS.filesystemBrowse]: (input) =>
@@ -3828,6 +4101,9 @@ export const layer = Layer.unwrap(
     const library = yield* LibraryService.LibraryService;
     const intel = yield* IntelService.IntelService;
     const wagent = yield* WagentService.WagentService;
+    const wagentRoutinesOuterOpt = yield* Effect.serviceOption(
+      WagentRoutineService.WagentRoutineService,
+    );
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
@@ -3935,6 +4211,14 @@ export const layer = Layer.unwrap(
                   Layer.succeed(WagentService.WagentService, wagent),
                 ),
               ),
+              Option.isSome(wagentRoutinesOuterOpt)
+                ? Layer.provide(
+                    Layer.succeed(
+                      WagentRoutineService.WagentRoutineService,
+                      wagentRoutinesOuterOpt.value,
+                    ),
+                  )
+                : (layer) => layer,
               Layer.provide(Layer.succeed(ThreadIssueService.ThreadIssueService, threadIssues)),
               Layer.provide(
                 Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),

@@ -138,6 +138,43 @@ export type OrchestrationV2LinkOrigin = typeof OrchestrationV2LinkOrigin.Type;
 export const linkOriginIsFenced = (origin: OrchestrationV2LinkOrigin) =>
   origin.access !== "full-access";
 
+export const WAGENT_BOT_LINK_ORIGIN_PREFIX = "wagent-bot:";
+export const WAGENT_BOT_PROJECT_ID_PREFIX = "wagent-bot-project:";
+
+export const wagentBotLinkOriginSessionId = (botId: string): string =>
+  `${WAGENT_BOT_LINK_ORIGIN_PREFIX}${botId}`;
+
+export const wagentBotProjectId = (botId: string): ProjectId =>
+  ProjectId.make(`${WAGENT_BOT_PROJECT_ID_PREFIX}${botId}`);
+
+export const isWagentBotLinkOriginSessionId = (sessionId: string | null | undefined): boolean =>
+  typeof sessionId === "string" && sessionId.startsWith(WAGENT_BOT_LINK_ORIGIN_PREFIX);
+
+export const isWagentBotLinkOrigin = (
+  origin: Pick<OrchestrationV2LinkOrigin, "sessionId"> | null | undefined,
+): boolean => isWagentBotLinkOriginSessionId(origin?.sessionId);
+
+export const wagentBotIdFromLinkOrigin = (
+  origin: Pick<OrchestrationV2LinkOrigin, "sessionId"> | null | undefined,
+): string | undefined => {
+  const sessionId = origin?.sessionId;
+  if (!isWagentBotLinkOriginSessionId(sessionId) || sessionId === undefined) return undefined;
+  const botId = sessionId.slice(WAGENT_BOT_LINK_ORIGIN_PREFIX.length);
+  return botId.length > 0 ? botId : undefined;
+};
+
+export const isWagentBotProjectId = (projectId: string | null | undefined): boolean =>
+  typeof projectId === "string" && projectId.startsWith(WAGENT_BOT_PROJECT_ID_PREFIX);
+
+export const wagentBotIdFromProjectId = (
+  projectId: string | null | undefined,
+): string | undefined => {
+  if (!isWagentBotProjectId(projectId) || projectId === undefined || projectId === null)
+    return undefined;
+  const botId = projectId.slice(WAGENT_BOT_PROJECT_ID_PREFIX.length);
+  return botId.length > 0 ? botId : undefined;
+};
+
 /**
  * The thread in a linked environment that delegated this one, when it did:
  * this thread is that parent's subagent, run here instead of there.

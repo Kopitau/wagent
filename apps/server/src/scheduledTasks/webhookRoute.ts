@@ -13,6 +13,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as Metrics from "../observability/Metrics.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as WagentRoutineService from "../wagent/WagentRoutineService.ts";
 import * as Workflows from "../workflows/Workflows.ts";
 import * as RelayDeliveryProof from "./RelayDeliveryProof.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
@@ -42,6 +43,9 @@ export const layer = HttpApiBuilder.group(
     const relayDeliveryProof = yield* RelayDeliveryProof.RelayDeliveryProof;
     const workflows = yield* Workflows.Workflows;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    const wagentRoutinesOpt = yield* Effect.serviceOption(
+      WagentRoutineService.WagentRoutineService,
+    );
     /**
      * The endpoint is raw so the signature is checked over the exact body
      * bytes; the service checks the token and signature.
@@ -103,6 +107,58 @@ export const layer = HttpApiBuilder.group(
       const relayParent = Option.isSome(relay)
         ? HttpTraceContext.fromHeaders(request.headers)
         : Option.none<Tracer.ExternalSpan>();
+      if (params.hookId.startsWith(WagentRoutineService.HOOK_PREFIX)) {
+        if (ManagedPolicy.deniedBy(managedPolicy, "webhookTasks") !== undefined) {
+          return json(403, { error: "blocked_by_policy" }, "blocked_by_policy");
+        }
+        if (Option.isNone(wagentRoutinesOpt)) {
+          return json(404, { error: "hook_not_found" }, "not_found");
+        }
+        const routineResult = yield* wagentRoutinesOpt.value
+          .triggerWebhook({
+            hookId: params.hookId,
+            token: params.token,
+            method: request.method,
+            path: `${WagentRoutineService.WEBHOOK_ROUTE_PREFIX}/${encodeURIComponent(params.hookId)}`,
+            query: queryIndex === -1 ? "" : request.url.slice(queryIndex + 1),
+            headers,
+            body: body.value,
+            bodyText: new TextDecoder().decode(body.value),
+            ...(relayDeliveryId ? { relayDeliveryId } : {}),
+            ...(relayReceivedAt ? { receivedAt: relayReceivedAt } : {}),
+          })
+          .pipe(
+            Option.isSome(relayParent)
+              ? (effect) =>
+                  effect.pipe(Effect.withParentSpan(relayParent.value), withRelayClientTracing)
+              : (effect) => effect,
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Wagent routine webhook delivery failed").pipe(
+                Effect.annotateLogs({ hookId: params.hookId }),
+                Effect.andThen(Effect.logDebug("Wagent routine webhook failure cause", { cause })),
+                Effect.as({ _tag: "error" as const }),
+              ),
+            ),
+          );
+        switch (routineResult._tag) {
+          case "accepted":
+            return json(202, { deliveryId: routineResult.deliveryId }, routineResult.outcome);
+          case "not_found":
+            return json(404, { error: "hook_not_found" }, "not_found");
+          case "rejected_signature":
+            return json(401, { error: "invalid_signature" }, "rejected_signature");
+          case "disabled":
+            return json(409, { error: "hook_disabled" }, "disabled");
+          case "blocked_by_policy":
+            return json(403, { error: "blocked_by_policy" }, "blocked_by_policy");
+          case "rate_limited":
+            return json(429, { error: routineResult.outcome }, routineResult.outcome);
+          case "expired":
+            return json(410, { error: "delivery_too_old" }, "expired");
+          case "error":
+            return json(500, { error: "internal_error" }, "error");
+        }
+      }
       if (params.hookId.startsWith(Workflows.HOOK_PREFIX)) {
         if (ManagedPolicy.deniedBy(managedPolicy, "webhookTasks") !== undefined) {
           return json(403, { error: "blocked_by_policy" }, "blocked_by_policy");

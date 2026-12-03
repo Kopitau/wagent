@@ -327,7 +327,11 @@ const RPC_AGGREGATES = {
   [WS_METHODS.wagentImportExportToLibrary]: "wagent",
   [WS_METHODS.wagentConvertToDoc]: "wagent",
   [WS_METHODS.wagentUpdateConfig]: "wagent",
+  [WS_METHODS.wagentBotsQuery]: "wagent",
+  [WS_METHODS.wagentBotsMutate]: "wagent",
+  [WS_METHODS.wagentAnswerInteraction]: "wagent",
   [WS_METHODS.subscribeWagentEvents]: "wagent",
+  [WS_METHODS.subscribeWagentBotEvents]: "wagent",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";
