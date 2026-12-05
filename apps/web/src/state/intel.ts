@@ -15,3 +15,11 @@ export function useIntelBootstrap(
     enabled && environmentId !== null ? intelEnvironment.bootstrap({ environmentId, input }) : null,
   );
 }
+
+export function useIntelVpsSyncStatus(environmentId: EnvironmentId | null, enabled: boolean) {
+  return useEnvironmentQuery(
+    enabled && environmentId !== null
+      ? intelEnvironment.vpsSyncStatus({ environmentId, input: undefined })
+      : null,
+  );
+}

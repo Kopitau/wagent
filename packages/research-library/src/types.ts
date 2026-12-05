@@ -676,6 +676,7 @@ export interface IntelItemRecord {
   readonly savedEntryId: string | null;
   readonly savedToModuleId: string | null;
   readonly sentToT3At: string | null;
+  readonly openedAt?: string | null | undefined;
   readonly dismissed: boolean;
 }
 

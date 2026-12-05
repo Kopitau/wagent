@@ -129,6 +129,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.intelRollbackProfile]: AuthOrchestrationOperateScope,
   [WS_METHODS.intelUpdateItemState]: AuthOrchestrationOperateScope,
   [WS_METHODS.intelOpenInDeepRead]: AuthOrchestrationOperateScope,
+  [WS_METHODS.intelVpsSyncUpdateConfig]: AuthSettingsWriteScope,
+  [WS_METHODS.intelVpsSyncTest]: AuthSettingsWriteScope,
+  [WS_METHODS.intelVpsSyncRunNow]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentSend]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentAbort]: AuthOrchestrationOperateScope,
   [WS_METHODS.wagentNewSession]: AuthOrchestrationOperateScope,
@@ -189,8 +192,12 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.wagentUpdateConfig || method === WS_METHODS.wagentBotsMutate) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
-  // Updating ima config manages server-stored secrets and external knowledge base endpoints.
-  if (method === WS_METHODS.libraryUpdateImaConfig) {
+  // Updating ima config or VPS sync config manages server-stored secrets and external endpoints.
+  if (
+    method === WS_METHODS.libraryUpdateImaConfig ||
+    method === WS_METHODS.intelVpsSyncUpdateConfig ||
+    method === WS_METHODS.intelVpsSyncTest
+  ) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
   if (

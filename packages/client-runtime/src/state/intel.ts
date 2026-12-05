@@ -108,5 +108,32 @@ export function createIntelEnvironmentAtoms<R, E>(
           bumpRevision(registry, environmentId);
         }),
     }),
+    vpsSyncStatus: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:intel:vps-sync-status",
+      tag: WS_METHODS.intelVpsSyncGetStatus,
+      staleTimeMs: 0,
+      idleTtlMs: INTEL_QUERY_IDLE_TTL_MS,
+      refreshTrigger: ({ environmentId }) => revisionAtom(environmentId),
+    }),
+    vpsSyncUpdateConfig: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:intel:vps-sync-update-config",
+      tag: WS_METHODS.intelVpsSyncUpdateConfig,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => {
+          bumpRevision(registry, environmentId);
+        }),
+    }),
+    vpsSyncTest: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:intel:vps-sync-test",
+      tag: WS_METHODS.intelVpsSyncTest,
+    }),
+    vpsSyncRunNow: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:intel:vps-sync-run-now",
+      tag: WS_METHODS.intelVpsSyncRunNow,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => {
+          bumpRevision(registry, environmentId);
+        }),
+    }),
   };
 }

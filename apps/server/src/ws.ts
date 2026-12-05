@@ -1,4 +1,8 @@
-import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
+import {
+  GitCommandError,
+  LibraryStorageError,
+  OrchestrationDispatchCommandError,
+} from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
@@ -280,6 +284,7 @@ import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as LibraryService from "./library/LibraryService.ts";
 import * as IntelService from "./intel/IntelService.ts";
+import * as ZhaoxiRelayWorker from "./intel/ZhaoxiRelayWorker.ts";
 import * as WagentRoutineService from "./wagent/WagentRoutineService.ts";
 import * as WagentService from "./wagent/WagentService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
@@ -749,7 +754,7 @@ const ServerWsRpcGroup = WsRpcGroup.middleware(RpcInstrumentation);
 // RpcGroup.toLayer derives each handler's requirements by scanning every RPC in
 // the group, so its type cost grows with handlers × RPCs. Near 200 methods that
 // crosses TypeScript's instantiation limit and the layer's requirements degrade to
-// `any`, so the handlers are registered as two disjoint, smaller groups.
+// `any`, so the handlers are registered as three disjoint, smaller groups.
 type ServerWsRpc = RpcGroup.Rpcs<typeof ServerWsRpcGroup>;
 const SPLIT_WS_RPC_PREFIXES = [
   "server",
@@ -758,19 +763,26 @@ const SPLIT_WS_RPC_PREFIXES = [
   "issueTrackers",
   "provider",
   "orchestration",
-  "study",
-  "intel",
 ] as const;
+const WAGENT_WS_RPC_PREFIXES = ["library", "study", "intel", "wagent"] as const;
 type SplitWsRpc = Extract<
   ServerWsRpc,
   { readonly _tag: `${(typeof SPLIT_WS_RPC_PREFIXES)[number]}.${string}` }
 >;
+type WagentWsRpc = Extract<
+  ServerWsRpc,
+  { readonly _tag: `${(typeof WAGENT_WS_RPC_PREFIXES)[number]}.${string}` }
+>;
+type OtherWsRpc = Exclude<ServerWsRpc, SplitWsRpc | WagentWsRpc>;
 const isSplitWsRpc = (rpc: ServerWsRpc): rpc is SplitWsRpc =>
   SPLIT_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`${prefix}.`));
-const isOtherWsRpc = (rpc: ServerWsRpc): rpc is Exclude<ServerWsRpc, SplitWsRpc> =>
-  !isSplitWsRpc(rpc);
+const isWagentWsRpc = (rpc: ServerWsRpc): rpc is WagentWsRpc =>
+  WAGENT_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`${prefix}.`));
+const isOtherWsRpc = (rpc: ServerWsRpc): rpc is OtherWsRpc =>
+  !isSplitWsRpc(rpc) && !isWagentWsRpc(rpc);
 const serverWsRpcs = Array.from(ServerWsRpcGroup.requests.values());
 const SplitWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isSplitWsRpc));
+const WagentWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isWagentWsRpc));
 const OtherWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isOtherWsRpc));
 function toAuthAccessStreamEvent(
   change: Exclude<
@@ -1540,6 +1552,7 @@ export const layerWsRpc = (
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
   settingsClient: { readonly secretReferences: boolean },
+  zhaoxiRelayOverride?: Option.Option<ZhaoxiRelayWorker.ZhaoxiRelayService["Service"]>,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -1601,6 +1614,8 @@ export const layerWsRpc = (
       const issues = yield* IssueService.IssueService;
       const library = yield* LibraryService.LibraryService;
       const intel = yield* IntelService.IntelService;
+      const zhaoxiRelayOpt =
+        zhaoxiRelayOverride ?? (yield* Effect.serviceOption(ZhaoxiRelayWorker.ZhaoxiRelayService));
       const wagent = yield* WagentService.WagentService;
       const wagentRoutinesOpt = yield* Effect.serviceOption(
         WagentRoutineService.WagentRoutineService,
@@ -3384,6 +3399,42 @@ export const layerWsRpc = (
         [WS_METHODS.intelRollbackProfile]: (input) => intel.rollbackProfile(input),
         [WS_METHODS.intelUpdateItemState]: (input) => intel.updateItemState(input),
         [WS_METHODS.intelOpenInDeepRead]: (input) => intel.openInDeepRead(input),
+        [WS_METHODS.intelVpsSyncGetStatus]: () =>
+          Option.isSome(zhaoxiRelayOpt)
+            ? zhaoxiRelayOpt.value.getStatus()
+            : Effect.fail(
+                new LibraryStorageError({
+                  operation: WS_METHODS.intelVpsSyncGetStatus,
+                  cause: "VPS sync service is not enabled on this server.",
+                }),
+              ),
+        [WS_METHODS.intelVpsSyncUpdateConfig]: (input) =>
+          Option.isSome(zhaoxiRelayOpt)
+            ? zhaoxiRelayOpt.value.updateConfig(input)
+            : Effect.fail(
+                new LibraryStorageError({
+                  operation: WS_METHODS.intelVpsSyncUpdateConfig,
+                  cause: "VPS sync service is not enabled on this server.",
+                }),
+              ),
+        [WS_METHODS.intelVpsSyncTest]: (input) =>
+          Option.isSome(zhaoxiRelayOpt)
+            ? zhaoxiRelayOpt.value.testConnection(input)
+            : Effect.fail(
+                new LibraryStorageError({
+                  operation: WS_METHODS.intelVpsSyncTest,
+                  cause: "VPS sync service is not enabled on this server.",
+                }),
+              ),
+        [WS_METHODS.intelVpsSyncRunNow]: () =>
+          Option.isSome(zhaoxiRelayOpt)
+            ? zhaoxiRelayOpt.value.syncNow()
+            : Effect.fail(
+                new LibraryStorageError({
+                  operation: WS_METHODS.intelVpsSyncRunNow,
+                  cause: "VPS sync service is not enabled on this server.",
+                }),
+              ),
         [WS_METHODS.wagentStatus]: () =>
           wagent.getStatus({
             redactImIdentifiers: !(
@@ -4075,10 +4126,13 @@ export const layerWsRpc = (
           ),
       });
       const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
-      const otherHandlers: Pick<typeof handlers, Exclude<ServerWsRpc, SplitWsRpc>["_tag"]> =
-        handlers;
+      const wagentHandlers: Pick<typeof handlers, WagentWsRpc["_tag"]> = handlers;
+      const otherHandlers: Pick<typeof handlers, OtherWsRpc["_tag"]> = handlers;
       return Context.merge(
-        yield* SplitWsRpcGroup.toHandlers(splitHandlers),
+        Context.merge(
+          yield* SplitWsRpcGroup.toHandlers(splitHandlers),
+          yield* WagentWsRpcGroup.toHandlers(wagentHandlers),
+        ),
         yield* OtherWsRpcGroup.toHandlers(otherHandlers),
       );
     }),
@@ -4100,6 +4154,7 @@ export const layer = Layer.unwrap(
     const issues = yield* IssueService.IssueService;
     const library = yield* LibraryService.LibraryService;
     const intel = yield* IntelService.IntelService;
+    const zhaoxiRelayOuterOpt = yield* Effect.serviceOption(ZhaoxiRelayWorker.ZhaoxiRelayService);
     const wagent = yield* WagentService.WagentService;
     const wagentRoutinesOuterOpt = yield* Effect.serviceOption(
       WagentRoutineService.WagentRoutineService,
@@ -4186,6 +4241,7 @@ export const layer = Layer.unwrap(
               serverBrowser,
               reportProfiles,
               readSettingsClient(url.value),
+              zhaoxiRelayOuterOpt,
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

@@ -170,6 +170,7 @@ export const IntelItem = Schema.Struct({
   savedEntryId: Schema.NullOr(IntelId),
   savedToModuleId: Schema.NullOr(IntelId),
   sentToT3At: Schema.NullOr(IsoDateTime),
+  openedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   dismissed: Schema.Boolean,
 });
 export type IntelItem = typeof IntelItem.Type;
@@ -324,6 +325,7 @@ export const IntelUpdateItemStateInput = Schema.Struct({
   savedEntryId: Schema.optional(Schema.NullOr(IntelId)),
   savedToModuleId: Schema.optional(Schema.NullOr(IntelId)),
   markSentToT3: Schema.optional(Schema.Boolean),
+  markOpened: Schema.optional(Schema.Boolean),
 });
 export type IntelUpdateItemStateInput = typeof IntelUpdateItemStateInput.Type;
 
@@ -337,3 +339,80 @@ export const IntelOpenInDeepReadResult = Schema.Struct({
   item: IntelItem,
 });
 export type IntelOpenInDeepReadResult = typeof IntelOpenInDeepReadResult.Type;
+
+export const IntelVpsSyncMode = Schema.Literals(["push_and_pull", "pull_only", "push_only"]);
+export type IntelVpsSyncMode = typeof IntelVpsSyncMode.Type;
+
+export const IntelVpsDeviceRole = Schema.Literals(["desktop", "mobile"]);
+export type IntelVpsDeviceRole = typeof IntelVpsDeviceRole.Type;
+
+export const IntelVpsSyncConfigSummary = Schema.Struct({
+  enabled: Schema.Boolean,
+  vpsUrl: Schema.String.check(Schema.isMaxLength(2048)),
+  hasDeviceToken: Schema.Boolean,
+  workerId: Schema.String.check(Schema.isMaxLength(120)),
+  syncMode: IntelVpsSyncMode,
+  syncIntel: Schema.Boolean,
+  syncLibrary: Schema.Boolean,
+  wkbMcpUrl: Schema.String.check(Schema.isMaxLength(2048)),
+  pollIntervalMs: Schema.Int.check(Schema.isBetween({ minimum: 3_000, maximum: 300_000 })),
+});
+export type IntelVpsSyncConfigSummary = typeof IntelVpsSyncConfigSummary.Type;
+
+export const IntelVpsSyncStatusResult = Schema.Struct({
+  config: IntelVpsSyncConfigSummary,
+  connected: Schema.Boolean,
+  deviceRole: Schema.NullOr(IntelVpsDeviceRole),
+  lastSyncAt: Schema.NullOr(IsoDateTime),
+  lastError: Schema.NullOr(Schema.String.check(Schema.isMaxLength(500))),
+  lastIntelPushedCount: NonNegativeInt,
+  lastIntelPulledCount: NonNegativeInt,
+  lastLibraryPulledCount: NonNegativeInt,
+  lastNotesPulledCount: NonNegativeInt,
+});
+export type IntelVpsSyncStatusResult = typeof IntelVpsSyncStatusResult.Type;
+
+export const IntelVpsSyncUpdateConfigInput = Schema.Struct({
+  enabled: Schema.optional(Schema.Boolean),
+  vpsUrl: Schema.optional(Schema.String.check(Schema.isMaxLength(2048))),
+  deviceToken: Schema.optional(Schema.String.check(Schema.isMaxLength(1024))),
+  clearDeviceToken: Schema.optional(Schema.Boolean),
+  workerId: Schema.optional(Schema.String.check(Schema.isMaxLength(120))),
+  syncMode: Schema.optional(IntelVpsSyncMode),
+  syncIntel: Schema.optional(Schema.Boolean),
+  syncLibrary: Schema.optional(Schema.Boolean),
+  wkbMcpUrl: Schema.optional(Schema.String.check(Schema.isMaxLength(2048))),
+  pollIntervalMs: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 3_000, maximum: 300_000 })),
+  ),
+});
+export type IntelVpsSyncUpdateConfigInput = typeof IntelVpsSyncUpdateConfigInput.Type;
+
+export const IntelVpsSyncTestInput = Schema.Struct({
+  vpsUrl: Schema.optional(Schema.String.check(Schema.isMaxLength(2048))),
+  deviceToken: Schema.optional(Schema.String.check(Schema.isMaxLength(1024))),
+});
+export type IntelVpsSyncTestInput = typeof IntelVpsSyncTestInput.Type;
+
+export const IntelVpsSyncTestResult = Schema.Struct({
+  ok: Schema.Boolean,
+  reachable: Schema.Boolean,
+  authenticated: Schema.Boolean,
+  deviceRole: Schema.NullOr(IntelVpsDeviceRole),
+  remoteIntelRevision: Schema.NullOr(NonNegativeInt),
+  remoteIntelItemCount: NonNegativeInt,
+  remoteSourceCount: NonNegativeInt,
+  message: Schema.String.check(Schema.isMaxLength(500)),
+});
+export type IntelVpsSyncTestResult = typeof IntelVpsSyncTestResult.Type;
+
+export const IntelVpsSyncRunResult = Schema.Struct({
+  ok: Schema.Boolean,
+  intelPushed: NonNegativeInt,
+  intelPulled: NonNegativeInt,
+  libraryPulled: NonNegativeInt,
+  notesPulled: NonNegativeInt,
+  warnings: Schema.Array(Schema.String),
+  status: IntelVpsSyncStatusResult,
+});
+export type IntelVpsSyncRunResult = typeof IntelVpsSyncRunResult.Type;

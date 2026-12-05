@@ -622,10 +622,18 @@ export function IntelPage() {
                     <article
                       key={item.id}
                       data-testid={`intel-card-${item.id}`}
-                      className="space-y-3 rounded-xl border border-border/75 bg-card p-4 shadow-2xs transition hover:border-border"
+                      className={cn(
+                        "space-y-3 rounded-xl border border-border/75 bg-card p-4 shadow-2xs transition hover:border-border",
+                        item.openedAt ? "opacity-80" : "border-l-2 border-l-primary",
+                      )}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {!item.openedAt ? (
+                            <Badge variant="default" size="sm">
+                              <T>Unread</T>
+                            </Badge>
+                          ) : null}
                           <Badge variant="secondary" size="sm">
                             {item.portalName}
                           </Badge>
@@ -647,6 +655,17 @@ export function IntelPage() {
                             href={item.url}
                             target="_blank"
                             rel="noreferrer"
+                            onClick={() => {
+                              if (canWrite && !item.openedAt) {
+                                void updateItemStateCmd({
+                                  environmentId,
+                                  input: {
+                                    id: TrimmedNonEmptyString.make(item.id),
+                                    markOpened: true,
+                                  },
+                                });
+                              }
+                            }}
                             className="inline-flex items-center gap-1 text-2xs text-muted-foreground hover:text-foreground"
                           >
                             <ExternalLinkIcon className="size-3" />

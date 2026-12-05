@@ -559,8 +559,14 @@ const make = Effect.fn("ReadingAiRunner.make")(function* () {
           continue;
         }
         if (snapshot.auth.status === "unauthenticated" || snapshot.status === "error") continue;
-        if (snapshot.driver !== "claudeAgent" && snapshot.driver !== "codex") continue;
-        for (const m of snapshot.models.slice(0, 8)) {
+        if (
+          snapshot.driver !== "claudeAgent" &&
+          snapshot.driver !== "codex" &&
+          snapshot.driver !== "antigravity"
+        ) {
+          continue;
+        }
+        for (const m of snapshot.models.slice(0, 12)) {
           if (m.supportsTextGeneration === false) continue;
           models.push({
             instanceId: snapshot.instanceId,
@@ -922,11 +928,43 @@ const make = Effect.fn("ReadingAiRunner.make")(function* () {
       !snapshot.enabled ||
       !snapshot.installed ||
       snapshot.auth.status === "unauthenticated" ||
-      (snapshot.driver !== "claudeAgent" && snapshot.driver !== "codex")
+      (snapshot.driver !== "claudeAgent" &&
+        snapshot.driver !== "codex" &&
+        snapshot.driver !== "antigravity")
     ) {
       return yield* new LibraryAiError({
         reason: `CLI provider '${chosen.instanceId}' is not ready or authenticated.`,
       });
+    }
+
+    if (snapshot.driver === "antigravity") {
+      const runStructured = instance?.textGeneration?.runStructured;
+      if (!runStructured) {
+        return yield* new LibraryAiError({
+          reason: `Provider '${chosen.instanceId}' does not support structured text generation.`,
+        });
+      }
+      const decoded = yield* runStructured({
+        cwd: "",
+        prompt: input.prompt,
+        outputSchema: input.schema,
+        modelSelection: {
+          instanceId,
+          model: chosen.model,
+        },
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new LibraryAiError({
+              reason: cause.detail.slice(0, 400),
+            }),
+        ),
+      );
+      return {
+        route: "cli_subscription" as const,
+        modelId: `${chosen.instanceId}/${chosen.model}`,
+        payload: decoded,
+      };
     }
 
     const cliDriver: "claudeAgent" | "codex" =

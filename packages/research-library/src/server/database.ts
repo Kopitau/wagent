@@ -281,6 +281,7 @@ export interface LibraryDatabase {
     readonly savedEntryId?: string | null | undefined;
     readonly savedToModuleId?: string | null | undefined;
     readonly markSentToT3?: boolean | undefined;
+    readonly markOpened?: boolean | undefined;
   }) => IntelItemRecord;
   readonly saveIntelBrief: (input: {
     readonly profileRevision: number;

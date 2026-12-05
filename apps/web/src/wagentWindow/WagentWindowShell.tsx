@@ -1,7 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { Outlet, useLocation, useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
-import { BookOpenIcon, BotIcon, NewspaperIcon } from "lucide-react";
+import { BookOpenIcon, BotIcon, CloudIcon, NewspaperIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { resolveActiveLibraryEnvironmentId } from "~/components/library/libraryFormatting.logic";
@@ -18,10 +18,12 @@ import {
 import { isElectron } from "~/env";
 import { cn } from "~/lib/utils";
 import { useEnvironments } from "~/state/environments";
+import { useIntelVpsSyncStatus } from "~/state/intel";
 
 import { WagentDrawer } from "./bridge/WagentDrawer";
 import { normalizeWagentWindowPath } from "./openWagentWindow";
 import { SendToT3Dialog, type SendToT3Source } from "./SendToT3Dialog";
+import { VpsSyncDialog } from "./VpsSyncDialog";
 import { useEffectiveWagentStatus, WagentStatusDot } from "./WagentStatusDot";
 import { type ActiveWagentEntryContext, WagentWindowContext } from "./WagentWindowContext";
 
@@ -45,6 +47,7 @@ export function WagentWindowShell({
   const [drawerOpen, setDrawerOpen] = useState(Boolean(initialOpenDrawer));
   const [sendSource, setSendSource] = useState<SendToT3Source | null>(null);
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
+  const [vpsDialogOpen, setVpsDialogOpen] = useState(false);
   const [activeEntryContext, setActiveEntryContext] = useState<ActiveWagentEntryContext | null>(
     null,
   );
@@ -58,6 +61,7 @@ export function WagentWindowShell({
     selectedEnvId,
     requestedEnvId,
   );
+  const vpsSyncStatus = useIntelVpsSyncStatus(activeEnvironmentId, activeEnvironmentId !== null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to Electron desktop bridge cross-window navigation requests
   useEffect(() => {
@@ -234,6 +238,21 @@ export function WagentWindowShell({
 
             <Button
               size="xs"
+              variant={vpsSyncStatus.data?.connected ? "secondary" : "outline"}
+              data-testid="wagent-vps-sync-toggle"
+              onClick={() => setVpsDialogOpen(true)}
+            >
+              <CloudIcon className="size-3.5" />
+              <T>VPS Sync</T>
+              {vpsSyncStatus.data?.connected ? (
+                <span className="size-1.5 rounded-full bg-success" />
+              ) : vpsSyncStatus.data?.lastError ? (
+                <span className="size-1.5 rounded-full bg-destructive" />
+              ) : null}
+            </Button>
+
+            <Button
+              size="xs"
               variant={drawerOpen ? "secondary" : "outline"}
               data-testid="wagent-drawer-toggle"
               onClick={() => setDrawerOpen((prev) => !prev)}
@@ -275,6 +294,12 @@ export function WagentWindowShell({
             source={sendSource}
           />
         ) : null}
+
+        <VpsSyncDialog
+          open={vpsDialogOpen}
+          onOpenChange={setVpsDialogOpen}
+          environmentId={activeEnvironmentId}
+        />
       </div>
     </WagentWindowContext.Provider>
   );

@@ -194,6 +194,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.libraryListFeeds]: AuthOrchestrationReadScope,
   [WS_METHODS.studyListTree]: AuthOrchestrationReadScope,
   [WS_METHODS.intelGetBootstrap]: AuthOrchestrationReadScope,
+  [WS_METHODS.intelVpsSyncGetStatus]: AuthOrchestrationReadScope,
   [WS_METHODS.shellOpenInEditor]: AuthOrchestrationOperateScope,
   [WS_METHODS.filesystemBrowse]: AuthFilesystemReadScope,
   [WS_METHODS.workspaceListFolders]: AuthFilesystemReadScope,

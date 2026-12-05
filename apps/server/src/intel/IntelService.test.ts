@@ -232,4 +232,208 @@ describe("IntelService + Study + EPUB DeepRead pipeline", () => {
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "lists and runs Antigravity (Gemini) models, parses multi-item numbered rules in fallback, keeps unread items pinned, and runs daily auto-refresh once per day",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-intel-agy-test-" });
+          const envId = EnvironmentId.make("env-intel-agy-test");
+
+          const antigravityInstanceId = ProviderInstanceId.make("antigravity");
+          let failAntigravity = false;
+          const antigravityCalls: string[] = [];
+
+          const mockAntigravityInstance = {
+            instanceId: antigravityInstanceId,
+            snapshot: {
+              getSnapshot: Effect.succeed({
+                instanceId: antigravityInstanceId,
+                driver: "antigravity",
+                displayName: "Antigravity",
+                enabled: true,
+                installed: true,
+                status: "ready",
+                auth: { status: "authenticated" },
+                models: [
+                  { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+                  { slug: "gemini-4-neon", name: "Gemini 4 Neon" },
+                ],
+              }),
+            },
+            textGeneration: {
+              runStructured: (req: { modelSelection: { model: string }; prompt: string }) => {
+                antigravityCalls.push(req.modelSelection.model);
+                if (failAntigravity) {
+                  return Effect.fail({
+                    _tag: "TextGenerationError",
+                    operation: "generateCommitMessage",
+                    detail: "Simulated Antigravity timeout",
+                  });
+                }
+                return Effect.succeed({
+                  reply: "已使用 Gemini 4 Hydrogen 解析 3 个关注方向。",
+                  patch: {
+                    summary: "3 个关注方向 + Hydrogen 中文翻译",
+                    preferredInstanceId: "antigravity",
+                    preferredModel: "gemini-4-hydrogen",
+                    digestFormatPatch: { language: "zh-CN" },
+                    addFocus: [
+                      { id: "f-1", label: "模型与 Agent RSI", weight: 1, expiresAt: null },
+                      {
+                        id: "f-2",
+                        label: "具身智能（触觉、模型、RSI）",
+                        weight: 1,
+                        expiresAt: null,
+                      },
+                      { id: "f-3", label: "AI4S（生物与材料）", weight: 1, expiresAt: null },
+                    ],
+                  },
+                });
+              },
+            },
+          };
+
+          const mockTextGenerators = Layer.mock(TextGenerators.TextGenerators)({
+            listModels: () => Effect.succeed({ models: [] }),
+            runner: () => Effect.undefined,
+          });
+          const mockRegistry = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            listInstances: Effect.succeed([mockAntigravityInstance as never]),
+            getInstance: (id) =>
+              Effect.succeed(
+                id === antigravityInstanceId ? (mockAntigravityInstance as never) : undefined,
+              ),
+          });
+          const baseLayers = Layer.mergeAll(
+            ServerConfig.layerTest(tempDir, tempDir),
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getEnvironmentId: Effect.succeed(envId),
+            }),
+            ServerSettings.layerTest({}),
+            mockTextGenerators,
+            mockRegistry,
+          );
+          const readingAiLayer = ReadingAiRunner.layer.pipe(Layer.provide(baseLayers));
+          const libraryLayer = LibraryService.layer.pipe(
+            Layer.provide(Layer.mergeAll(baseLayers, readingAiLayer)),
+          );
+          const intelLayer = IntelService.layer.pipe(
+            Layer.provide(Layer.mergeAll(libraryLayer, readingAiLayer)),
+          );
+
+          yield* Effect.gen(function* () {
+            const intel = yield* IntelService.IntelService;
+
+            // 1. Antigravity (Gemini 4 Hydrogen / Neon) appears in Intel bootstrap models
+            const boot = yield* intel.getBootstrap({});
+            expect(boot.models.some((m) => m.model === "gemini-4-hydrogen")).toBe(true);
+            expect(boot.models.some((m) => m.model === "gemini-4-neon")).toBe(true);
+
+            // 2. Director uses Antigravity structured runner directly
+            const userPrompt =
+              "需要你把论文以及资讯信息 博客等全部用 hydrogen 模型翻译成中文，提升我的阅读效率。目前主要给我关注 1 模型方面：模型或者 agent RSI，以及模型大厂相应的模型架构，训练等进展和技术报告。2具身智能的大进展包含触觉 模型和RSI。3 AI4S 主要看生物和材料领域。这个应该每天更新，同时如果你推送的我没有点开就保持在页面上。";
+            const llmTurn = yield* intel.directorSend({
+              message: userPrompt,
+              instanceId: "antigravity",
+              model: "gemini-4-hydrogen",
+            });
+            expect(antigravityCalls).toEqual(["gemini-4-hydrogen"]);
+            expect(llmTurn.assistantMessage.proposedPatch?.addFocus).toHaveLength(3);
+            expect(llmTurn.assistantMessage.proposedPatch?.preferredModel).toBe(
+              "gemini-4-hydrogen",
+            );
+
+            // 3. Even when LLM fails, fallback parses ALL 3 numbered items, model, language, multiple categories, and surfaces error reason
+            failAntigravity = true;
+            const fbTurn = yield* intel.directorSend({
+              message: userPrompt,
+              instanceId: "antigravity",
+              model: "gemini-4-hydrogen",
+            });
+            expect(fbTurn.assistantMessage.content).toContain("Simulated Antigravity timeout");
+            const fbPatch = fbTurn.assistantMessage.proposedPatch;
+            expect(fbPatch?.addFocus).toHaveLength(3);
+            expect(fbPatch?.addFocus?.[0]?.label).toContain("模型方面");
+            expect(fbPatch?.addFocus?.[1]?.label).toContain("具身智能");
+            expect(fbPatch?.addFocus?.[2]?.label).toContain("AI4S");
+            expect(fbPatch?.digestFormatPatch?.language).toBe("zh-CN");
+            expect(fbPatch?.preferredInstanceId).toBe("antigravity");
+            expect(fbPatch?.preferredModel).toBe("gemini-4-hydrogen");
+            expect(fbPatch?.upsertCategoryRules?.map((r) => r.category)).toEqual(
+              expect.arrayContaining(["paper", "blog"]),
+            );
+
+            // 4. Daily refresh runs once and skips on second call same day; unopened items stay pinned above opened items
+            let fetchCounter = 0;
+            const fakeFetch: IntelService.PortalFetchFn = async (portal) => {
+              if (portal.category !== "paper") {
+                return { status: "ok", error: null, candidates: [] };
+              }
+              fetchCounter += 1;
+              return {
+                status: "ok",
+                error: null,
+                candidates: [
+                  {
+                    dedupeKey: "paper-high-opened",
+                    portalId: portal.id,
+                    portalName: portal.name,
+                    category: "paper",
+                    title: "High Relevance Paper (will be opened)",
+                    url: "https://arxiv.org/abs/2604.10001",
+                    author: "Alice",
+                    publishedAt: "2026-12-05T00:00:00Z",
+                    rawExcerpt: "RSI model architecture paper",
+                  },
+                  {
+                    dedupeKey: "paper-unread-pinned",
+                    portalId: portal.id,
+                    portalName: portal.name,
+                    category: "paper",
+                    title: "Unread Paper (must stay pinned)",
+                    url: "https://arxiv.org/abs/2604.10002",
+                    author: "Bob",
+                    publishedAt: "2026-12-05T00:00:00Z",
+                    rawExcerpt: "Embodied intelligence tactile paper",
+                  },
+                ],
+              };
+            };
+
+            const ranFirst = yield* intel.runDailyRefreshIfDue({
+              fetchPortalCandidatesFn: fakeFetch,
+            });
+            expect(ranFirst).toBe(true);
+            expect(fetchCounter).toBeGreaterThan(0);
+
+            const ranSecond = yield* intel.runDailyRefreshIfDue({
+              fetchPortalCandidatesFn: fakeFetch,
+            });
+            expect(ranSecond).toBe(false);
+
+            const afterRefresh = yield* intel.getBootstrap({ category: "paper" });
+            const firstItem = afterRefresh.items[0]!;
+            const secondItem = afterRefresh.items[1]!;
+            expect(firstItem.openedAt).toBeNull();
+            expect(secondItem.openedAt).toBeNull();
+
+            // Mark first item opened; second (unread) item should now be sorted first
+            const openedState = yield* intel.updateItemState({
+              id: firstItem.id,
+              markOpened: true,
+            });
+            expect(openedState.openedAt).toBeTruthy();
+
+            const afterOpen = yield* intel.getBootstrap({ category: "paper" });
+            expect(afterOpen.items[0]?.id).toBe(secondItem.id);
+            expect(afterOpen.items[0]?.openedAt).toBeNull();
+            expect(afterOpen.items[1]?.id).toBe(firstItem.id);
+            expect(afterOpen.items[1]?.openedAt).toBeTruthy();
+          }).pipe(Effect.provide(Layer.mergeAll(libraryLayer, intelLayer)));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

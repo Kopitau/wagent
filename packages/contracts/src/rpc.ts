@@ -592,6 +592,11 @@ import {
   IntelItem,
   IntelOpenInDeepReadInput,
   IntelOpenInDeepReadResult,
+  IntelVpsSyncRunResult,
+  IntelVpsSyncStatusResult,
+  IntelVpsSyncTestInput,
+  IntelVpsSyncTestResult,
+  IntelVpsSyncUpdateConfigInput,
   IntelPortal,
   IntelRefreshInput,
   IntelRefreshResult,
@@ -895,6 +900,10 @@ export const WS_METHODS = {
   intelRollbackProfile: "intel.rollbackProfile",
   intelUpdateItemState: "intel.updateItemState",
   intelOpenInDeepRead: "intel.openInDeepRead",
+  intelVpsSyncGetStatus: "intel.vpsSyncGetStatus",
+  intelVpsSyncUpdateConfig: "intel.vpsSyncUpdateConfig",
+  intelVpsSyncTest: "intel.vpsSyncTest",
+  intelVpsSyncRunNow: "intel.vpsSyncRunNow",
 
   wagentStatus: "wagent.status",
   wagentSend: "wagent.send",
@@ -2164,6 +2173,28 @@ const WsIntelOpenInDeepReadRpc = Rpc.make(WS_METHODS.intelOpenInDeepRead, {
   error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
 });
 
+const WsIntelVpsSyncGetStatusRpc = Rpc.make(WS_METHODS.intelVpsSyncGetStatus, {
+  success: IntelVpsSyncStatusResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelVpsSyncUpdateConfigRpc = Rpc.make(WS_METHODS.intelVpsSyncUpdateConfig, {
+  payload: IntelVpsSyncUpdateConfigInput,
+  success: IntelVpsSyncStatusResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelVpsSyncTestRpc = Rpc.make(WS_METHODS.intelVpsSyncTest, {
+  payload: IntelVpsSyncTestInput,
+  success: IntelVpsSyncTestResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
+const WsIntelVpsSyncRunNowRpc = Rpc.make(WS_METHODS.intelVpsSyncRunNow, {
+  success: IntelVpsSyncRunResult,
+  error: Schema.Union([LibraryRpcError, EnvironmentAuthorizationError]),
+});
+
 const WsWagentStatusRpc = Rpc.make(WS_METHODS.wagentStatus, {
   success: WagentStatusResult,
   error: Schema.Union([WagentRpcError, EnvironmentAuthorizationError]),
@@ -3227,6 +3258,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsIntelRollbackProfileRpc,
   WsIntelUpdateItemStateRpc,
   WsIntelOpenInDeepReadRpc,
+  WsIntelVpsSyncGetStatusRpc,
+  WsIntelVpsSyncUpdateConfigRpc,
+  WsIntelVpsSyncTestRpc,
+  WsIntelVpsSyncRunNowRpc,
   WsWagentStatusRpc,
   WsWagentSendRpc,
   WsWagentAbortRpc,

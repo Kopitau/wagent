@@ -21,7 +21,7 @@ import {
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
 
-export type Operation = keyof ProviderTextGeneration;
+export type Operation = Exclude<keyof ProviderTextGeneration, "runStructured">;
 
 export interface Request<S extends Schema.Top> {
   readonly operation: Operation;
@@ -201,6 +201,15 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
     });
   });
 
+  const runStructured: NonNullable<ProviderTextGeneration["runStructured"]> = (input) =>
+    run({
+      operation: "generateCommitMessage",
+      cwd: input.cwd,
+      prompt: input.prompt,
+      outputSchema: input.outputSchema,
+      modelSelection: input.modelSelection,
+    });
+
   return {
     generateCommitMessage,
     generatePrContent,
@@ -208,5 +217,6 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
     generateThreadTitle,
     generateReviewGuide,
     generateTranscriptionPostProcessing,
+    runStructured,
   } satisfies ProviderTextGeneration;
 }

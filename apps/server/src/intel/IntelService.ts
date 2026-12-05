@@ -23,6 +23,7 @@ import {
   type IntelUpdateItemStateInput,
   type IntelUpsertPortalInput,
   LibraryNotFoundError,
+  type LibraryReadingModelOption,
   type LibraryRpcError,
 } from "@t3tools/contracts";
 import type {
@@ -43,6 +44,7 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as Schedule from "effect/Schedule";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -554,20 +556,32 @@ function buildDirectorPrompt(
   history: ReadonlyArray<IntelDirectorMessageRecord>,
   userMessage: string,
   nowIso: string,
+  availableModels: ReadonlyArray<LibraryReadingModelOption> = [],
 ): string {
   const recentHistory = history
     .slice(-8)
     .map((m) => `${m.role === "user" ? "用户" : "采编助手"}: ${m.content}`)
     .join("\n");
 
+  const modelCatalog = availableModels.map((m) => ({
+    instanceId: m.instanceId,
+    model: m.model,
+    label: m.label,
+    providerLabel: m.providerLabel,
+  }));
+
   return [
     "你是 Wagent 独立窗口中的『采编指示台』助手（由 T3 Code Provider 驱动）。",
-    "用户会用自然语言提出近期关注重点、某类入口（x / paper / hf / blog / custom）的过滤要求、提炼版式偏好、或者增删改暂停资讯入口。",
+    "用户会用自然语言提出近期关注重点、某类入口（x / paper / hf / blog / custom）的过滤要求、提炼版式与语言偏好、偏好翻译/采编模型、或者增删改暂停资讯入口。",
     "请你：",
     "1. 在 reply 中用简洁清晰的中文回应用户的意图，说明拟修改哪些规则；",
     "2. 若用户提出了具体的采编变更诉求，在 patch 中生成结构化 IntelProfilePatch（用户将在界面点击『应用』或『忽略』，尚未直接生效）；若用户只是闲聊或询问当前状态，则 patch 返回 null。",
+    "3. 若用户用编号列表（如 1... 2... 3...）或多个方向描述关注重点，必须把每一条关注方向都完整提取到 patch.addFocus（或 patch.replaceFocus）中，不要遗漏任何一条。",
+    "4. 若用户要求翻译成中文，请设置 patch.digestFormatPatch.language = 'zh-CN'；若用户指定了模型名称（如 hydrogen / neon / sonnet 等），请从下方可用模型列表中匹配最相近的模型，并在 patch 中设置 preferredInstanceId 与 preferredModel。",
+    "5. 若用户同时提到多类内容（如论文、博客、资讯等），请为涉及的多个分类分别生成 upsertCategoryRules。",
     `当前时间：${nowIso}（若用户说“这两周/本周/近三天”，请换算成 ISO8601 expiresAt；长期关注则 expiresAt 设为 null）。`,
     `当前采编画像 (r${profile.revision})：${JSON.stringify(profile)}`,
+    modelCatalog.length > 0 ? `当前可用 T3 模型列表：${JSON.stringify(modelCatalog)}` : "",
     `当前资讯入口列表：${JSON.stringify(
       portals.map((p) => ({
         id: p.id,
@@ -585,10 +599,73 @@ function buildDirectorPrompt(
     .join("\n\n");
 }
 
+function stripTrailingMetaClauses(segment: string): string {
+  return segment
+    .replace(/[。；;，,\s]*(?:这个|以上|这些)?(?:应该|需要|请)?(?:每天|每日|定时)[\s\S]*$/u, "")
+    .replace(/[。；;，,\s]*同时(?:如果|若)?(?:你推送|推送|没有点开|未点开|未读)[\s\S]*$/u, "")
+    .replace(/[。；;，,\s]+$/u, "")
+    .trim();
+}
+
+function extractFallbackFocusTopics(text: string): ReadonlyArray<string> {
+  // 1. Prefer numbered multi-item lists like "1 模型方面：...。2具身智能...。3 AI4S..."
+  const numberedMatches = Array.from(
+    text.matchAll(
+      /(?:^|[\s。；;，,：:])([1-9])(?:[.、．)）]\s*|\s+|(?=[\u4e00-\u9fffA-Za-z]))([\s\S]+?)(?=(?:[\s。；;，,：:][1-9](?:[.、．)）]\s*|\s+|(?=[\u4e00-\u9fffA-Za-z])))|$)/gu,
+    ),
+  );
+  if (numberedMatches.length >= 2) {
+    const extracted = numberedMatches
+      .map((match) => stripTrailingMetaClauses(match[2] ?? "").slice(0, 120))
+      .filter((topic) => topic.length >= 2)
+      .slice(0, 12);
+    if (extracted.length > 0) {
+      return extracted;
+    }
+  }
+
+  // 2. Fallback to single-clause "关注/重点/聚焦" extraction
+  const focusMatch = /(?:关注|重点|聚焦|focus\s+on)[:：\s]*([^。\n]{2,160})/iu.exec(text);
+  if (focusMatch?.[1]) {
+    const cleaned = stripTrailingMetaClauses(focusMatch[1]);
+    return cleaned
+      .split(/[、;；]+/u)
+      .map((s) => s.trim().slice(0, 120))
+      .filter((s) => s.length >= 2)
+      .slice(0, 8);
+  }
+
+  return [];
+}
+
+function matchRequestedModel(
+  text: string,
+  availableModels: ReadonlyArray<LibraryReadingModelOption>,
+): LibraryReadingModelOption | undefined {
+  if (availableModels.length === 0) return undefined;
+  const lower = text.toLowerCase();
+  // Exact model id match first
+  const exact = availableModels.find((m) => lower.includes(m.model.toLowerCase()));
+  if (exact) return exact;
+  // Token match against model id segments (e.g. "hydrogen" -> "gemini-4-hydrogen")
+  for (const m of availableModels) {
+    const tokens = m.model
+      .toLowerCase()
+      .split(/[-_/\s]+/u)
+      .filter((t) => t.length >= 4 && t !== "gemini" && t !== "claude" && t !== "model");
+    if (tokens.some((token) => lower.includes(token))) {
+      return m;
+    }
+  }
+  return undefined;
+}
+
 function fallbackBuildDirectorProposal(
   profile: IntelProfileRecord,
   userMessage: string,
   nowIso: string,
+  availableModels: ReadonlyArray<LibraryReadingModelOption> = [],
+  aiErrorReason?: string | null,
 ): { readonly reply: string; readonly patch: IntelProfilePatchRecord | null } {
   const text = userMessage.trim();
   const patch: {
@@ -599,6 +676,8 @@ function fallbackBuildDirectorProposal(
       style?: "3_sentence_summary" | "5_bullets" | "table" | "deep_memo";
       language?: "zh-CN" | "en" | "bilingual";
     };
+    preferredInstanceId?: string | null;
+    preferredModel?: string | null;
     upsertPortals?: Array<{
       name: string;
       category: IntelCategory;
@@ -634,8 +713,18 @@ function fallbackBuildDirectorProposal(
   if (/双语|bilingual/iu.test(text)) {
     patch.digestFormatPatch = { ...patch.digestFormatPatch, language: "bilingual" };
     mutated = true;
+  } else if (/翻译成中文|译成中文|用中文|简体中文|中文/iu.test(text)) {
+    patch.digestFormatPatch = { ...patch.digestFormatPatch, language: "zh-CN" };
+    mutated = true;
   } else if (/英文|english/iu.test(text)) {
     patch.digestFormatPatch = { ...patch.digestFormatPatch, language: "en" };
+    mutated = true;
+  }
+
+  const matchedModel = matchRequestedModel(text, availableModels);
+  if (matchedModel) {
+    patch.preferredInstanceId = matchedModel.instanceId;
+    patch.preferredModel = matchedModel.model;
     mutated = true;
   }
 
@@ -655,46 +744,34 @@ function fallbackBuildDirectorProposal(
     mutated = true;
   }
 
-  const focusMatch = /(?:关注|重点|聚焦|focus\s+on)[:：\s]*([^。；;\n]{2,60})/iu.exec(text);
-  if (focusMatch?.[1]) {
-    const rawTopics = focusMatch[1]
-      .split(/[、,，和与/]+/u)
-      .map((s) => s.trim())
-      .filter((s) => s.length >= 2)
-      .slice(0, 4);
-    if (rawTopics.length > 0) {
-      const parsedNow = DateTime.make(nowIso);
-      const baseIdToken = Option.isSome(parsedNow)
-        ? String(DateTime.toEpochMillis(parsedNow.value))
-        : nowIso.replace(/[^0-9]/gu, "").slice(0, 14);
-      const twoWeeksOut =
-        Option.isSome(parsedNow) && /两周|2\s*weeks/iu.test(text)
-          ? DateTime.formatIso(DateTime.addDuration(parsedNow.value, Duration.days(14)))
-          : Option.isSome(parsedNow) && /本周|一周|7\s*天/iu.test(text)
-            ? DateTime.formatIso(DateTime.addDuration(parsedNow.value, Duration.days(7)))
-            : null;
-      patch.addFocus = rawTopics.map((label, idx) => ({
-        id: `focus-${baseIdToken}-${idx}`,
-        label,
-        weight: 1,
-        expiresAt: twoWeeksOut,
-      }));
-      mutated = true;
-    }
+  const rawTopics = extractFallbackFocusTopics(text);
+  if (rawTopics.length > 0) {
+    const parsedNow = DateTime.make(nowIso);
+    const baseIdToken = Option.isSome(parsedNow)
+      ? String(DateTime.toEpochMillis(parsedNow.value))
+      : nowIso.replace(/[^0-9]/gu, "").slice(0, 14);
+    const twoWeeksOut =
+      Option.isSome(parsedNow) && /两周|2\s*weeks/iu.test(text)
+        ? DateTime.formatIso(DateTime.addDuration(parsedNow.value, Duration.days(14)))
+        : Option.isSome(parsedNow) && /本周|一周|7\s*天/iu.test(text)
+          ? DateTime.formatIso(DateTime.addDuration(parsedNow.value, Duration.days(7)))
+          : null;
+    patch.addFocus = rawTopics.map((label, idx) => ({
+      id: `focus-${baseIdToken}-${idx}`,
+      label,
+      weight: 1,
+      expiresAt: twoWeeksOut,
+    }));
+    mutated = true;
   }
 
-  const targetCategory: IntelCategory | null = /论文|arxiv|paper/iu.test(text)
-    ? "paper"
-    : /\bx\b|twitter|推文/iu.test(text)
-      ? "x"
-      : /huggingface|\bhf\b/iu.test(text)
-        ? "hf"
-        : /博客|blog|rss/iu.test(text)
-          ? "blog"
-          : null;
+  const matchedCategories: IntelCategory[] = [];
+  if (/论文|arxiv|paper/iu.test(text)) matchedCategories.push("paper");
+  if (/\bx\b|twitter|推文/iu.test(text)) matchedCategories.push("x");
+  if (/huggingface|\bhf\b/iu.test(text)) matchedCategories.push("hf");
+  if (/博客|资讯|blog|rss/iu.test(text)) matchedCategories.push("blog");
 
-  if (targetCategory) {
-    const existing = profile.categoryRules.find((r) => r.category === targetCategory);
+  if (matchedCategories.length > 0) {
     const excludeMatch = /(?:排除|过滤|不看|exclude)[:：\s]*([^。；;\n]{1,50})/iu.exec(text);
     const extraExclude = excludeMatch?.[1]
       ? excludeMatch[1]
@@ -702,14 +779,15 @@ function fallbackBuildDirectorProposal(
           .map((s) => s.trim())
           .filter(Boolean)
       : [];
-    patch.upsertCategoryRules = [
-      {
-        category: targetCategory,
+    patch.upsertCategoryRules = matchedCategories.map((category) => {
+      const existing = profile.categoryRules.find((r) => r.category === category);
+      return {
+        category,
         mustInclude: existing ? [...existing.mustInclude] : [],
         mustExclude: [...new Set([...(existing?.mustExclude ?? []), ...extraExclude])].slice(0, 24),
         customInstruction: text.slice(0, 500),
-      },
-    ];
+      };
+    });
     mutated = true;
   }
 
@@ -721,16 +799,19 @@ function fallbackBuildDirectorProposal(
     patch.addFocus = [
       {
         id: `focus-${baseIdToken}`,
-        label: text.slice(0, 60),
+        label: text.slice(0, 120),
         weight: 1,
         expiresAt: null,
       },
     ];
   }
 
+  const reasonNote = aiErrorReason
+    ? `大模型调用失败（${aiErrorReason}），已使用增强版多条目本地规则解析生成预览`
+    : "当前未检测到可用的 T3 AI 模型，已使用增强版多条目本地规则解析生成预览";
+
   return {
-    reply:
-      "已根据你的要求整理出结构化采编变更草案（当前未检测到可用的 T3 AI 模型，已使用本地规则解析生成预览）。确认无误后点击『应用』即可生成新版本画像。",
+    reply: `已根据你的要求整理出结构化采编变更草案（${reasonNote}）。确认无误后点击『应用』即可生成新版本画像。`,
     patch,
   };
 }
@@ -761,6 +842,36 @@ export interface IntelBriefDigestResult {
   readonly digestText: string;
 }
 
+export interface IntelRemoteSnapshotInput {
+  readonly profileRevision?: number | undefined;
+  readonly brief?: {
+    readonly headline?: string | undefined;
+    readonly overviewBullets?: ReadonlyArray<string> | undefined;
+    readonly filteredCount?: number | undefined;
+    readonly modelId?: string | undefined;
+  } | null;
+  readonly items?:
+    | ReadonlyArray<{
+        readonly id?: string | undefined;
+        readonly portalId?: string | undefined;
+        readonly portalName?: string | undefined;
+        readonly category?: string | undefined;
+        readonly title?: string | undefined;
+        readonly url?: string | null | undefined;
+        readonly fetchedAt?: string | null | undefined;
+        readonly author?: string | null | undefined;
+        readonly publishedAt?: string | null | undefined;
+        readonly rawExcerpt?: string | undefined;
+        readonly digestBullets?: ReadonlyArray<string> | undefined;
+        readonly whyItMatters?: string | undefined;
+        readonly relevanceScore?: number | undefined;
+        readonly matchedFocus?: ReadonlyArray<string> | undefined;
+        readonly filteredOut?: boolean | undefined;
+        readonly filterReason?: string | null | undefined;
+      }>
+    | undefined;
+}
+
 export class IntelService extends Context.Service<
   IntelService,
   {
@@ -775,6 +886,14 @@ export class IntelService extends Context.Service<
       input: IntelRefreshInput,
       options?: { readonly fetchPortalCandidatesFn?: PortalFetchFn | undefined },
     ) => Effect.Effect<IntelRefreshResult, LibraryRpcError>;
+    /** Automatically runs a daily refresh if no brief was generated today and enabled portals exist. */
+    readonly runDailyRefreshIfDue: (options?: {
+      readonly fetchPortalCandidatesFn?: PortalFetchFn | undefined;
+    }) => Effect.Effect<boolean, LibraryRpcError>;
+    /** Merges pulled VPS Intel items and brief into local storage without overwriting local opened/dismissed flags. */
+    readonly importRemoteSnapshot: (
+      input: IntelRemoteSnapshotInput,
+    ) => Effect.Effect<{ readonly importedCount: number }, LibraryRpcError>;
     readonly upsertPortal: (
       input: IntelUpsertPortalInput,
     ) => Effect.Effect<IntelPortal, LibraryRpcError>;
@@ -1083,9 +1202,18 @@ const make = Effect.fn("IntelService.make")(function* () {
 
     let replyText = "";
     let proposedPatch: IntelProfilePatchRecord | null = null;
+    let aiErrorReason: string | null = null;
+    const availableModels = Option.isSome(readingAiOpt) ? yield* readingAiOpt.value.listModels : [];
 
     if (Option.isSome(readingAiOpt)) {
-      const prompt = buildDirectorPrompt(profile, portals, history, input.message, nowIso);
+      const prompt = buildDirectorPrompt(
+        profile,
+        portals,
+        history,
+        input.message,
+        nowIso,
+        availableModels,
+      );
       const aiOutcome = yield* readingAiOpt.value
         .executeStructuredPrompt({
           prompt,
@@ -1098,11 +1226,22 @@ const make = Effect.fn("IntelService.make")(function* () {
       if (aiOutcome._tag === "Success") {
         replyText = aiOutcome.success.payload.reply;
         proposedPatch = aiOutcome.success.payload.patch as IntelProfilePatchRecord | null;
+      } else {
+        aiErrorReason =
+          "reason" in aiOutcome.failure && typeof aiOutcome.failure.reason === "string"
+            ? aiOutcome.failure.reason
+            : String(aiOutcome.failure);
       }
     }
 
     if (!replyText) {
-      const fb = fallbackBuildDirectorProposal(profile, input.message, nowIso);
+      const fb = fallbackBuildDirectorProposal(
+        profile,
+        input.message,
+        nowIso,
+        availableModels,
+        aiErrorReason,
+      );
       replyText = fb.reply;
       proposedPatch = fb.patch;
     }
@@ -1184,9 +1323,12 @@ const make = Effect.fn("IntelService.make")(function* () {
     if (item.savedEntryId) {
       const existingRes = yield* library.get({ id: item.savedEntryId }).pipe(Effect.result);
       if (existingRes._tag === "Success") {
+        const openedItem = yield* library.withDatabase("intelMarkOpenedExisting", (db) =>
+          db.updateIntelItemState({ id: item.id, markOpened: true }),
+        );
         return {
           entry: existingRes.success.entry,
-          item: toContractItem(item),
+          item: toContractItem(openedItem),
         };
       }
     }
@@ -1223,6 +1365,7 @@ const make = Effect.fn("IntelService.make")(function* () {
       db.updateIntelItemState({
         id: item.id,
         savedEntryId: entryId,
+        markOpened: true,
       }),
     );
     const fullEntry = yield* library.get({ id: entryId });
@@ -1299,10 +1442,143 @@ const make = Effect.fn("IntelService.make")(function* () {
     });
   });
 
+  const runDailyRefreshIfDue: IntelService["Service"]["runDailyRefreshIfDue"] = Effect.fn(
+    "IntelService.runDailyRefreshIfDue",
+  )(function* (options) {
+    const todayKey = DateTime.formatIsoDateUtc(yield* DateTime.now);
+    const { latestBrief, enabledPortalCount } = yield* library.withDatabase(
+      "intelDailyRefreshCheck",
+      (db) => {
+        db.ensureIntelSeeded();
+        return {
+          latestBrief: db.getLatestIntelBrief(),
+          enabledPortalCount: db.listIntelPortals().filter((p) => p.enabled).length,
+        };
+      },
+    );
+    if (enabledPortalCount === 0) {
+      return false;
+    }
+    const lastDayKey = latestBrief?.generatedAt.slice(0, 10) ?? null;
+    if (lastDayKey !== null && lastDayKey >= todayKey) {
+      return false;
+    }
+    yield* refresh({}, options);
+    return true;
+  });
+
+  const importRemoteSnapshot: IntelService["Service"]["importRemoteSnapshot"] = Effect.fn(
+    "IntelService.importRemoteSnapshot",
+  )(function* (input) {
+    const rawItems = input.items ?? [];
+    if (rawItems.length === 0 && !input.brief) {
+      return { importedCount: 0 };
+    }
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const validCategories = new Set<IntelCategory>(["x", "paper", "hf", "blog", "custom"]);
+    const toUpsert: UpsertIntelItemRecordInput[] = [];
+    for (const item of rawItems.slice(0, 120)) {
+      const title = typeof item.title === "string" ? item.title.trim() : "";
+      if (!title) continue;
+      const category: IntelCategory =
+        typeof item.category === "string" && validCategories.has(item.category as IntelCategory)
+          ? (item.category as IntelCategory)
+          : "custom";
+      const portalId =
+        typeof item.portalId === "string" && item.portalId.trim()
+          ? item.portalId.trim().slice(0, 128)
+          : "vps-sync";
+      const dedupeKey =
+        typeof item.url === "string" && item.url.trim()
+          ? `vps-url:${item.url.trim()}`
+          : typeof item.id === "string" && item.id.trim()
+            ? `vps-id:${item.id.trim()}`
+            : `vps-title:${category}:${title.slice(0, 160)}`;
+      toUpsert.push({
+        dedupeKey,
+        portalId,
+        portalName:
+          typeof item.portalName === "string" && item.portalName.trim()
+            ? item.portalName.trim().slice(0, 200)
+            : "VPS Sync",
+        category,
+        title: title.slice(0, 400),
+        url:
+          typeof item.url === "string" && item.url.trim() ? item.url.trim().slice(0, 2048) : null,
+        author:
+          typeof item.author === "string" && item.author.trim()
+            ? item.author.trim().slice(0, 200)
+            : null,
+        publishedAt:
+          typeof item.publishedAt === "string" && item.publishedAt.trim()
+            ? item.publishedAt.trim().slice(0, 64)
+            : null,
+        fetchedAt:
+          typeof item.fetchedAt === "string" && item.fetchedAt.trim()
+            ? item.fetchedAt.trim().slice(0, 64)
+            : nowIso,
+        rawExcerpt: typeof item.rawExcerpt === "string" ? item.rawExcerpt.slice(0, 24_000) : "",
+        digestBullets: Array.isArray(item.digestBullets)
+          ? item.digestBullets
+              .filter((b): b is string => typeof b === "string" && b.trim().length > 0)
+              .map((b) => b.trim().slice(0, 600))
+              .slice(0, 12)
+          : [],
+        whyItMatters:
+          typeof item.whyItMatters === "string" ? item.whyItMatters.slice(0, 1_000) : "",
+        relevanceScore:
+          typeof item.relevanceScore === "number" && Number.isFinite(item.relevanceScore)
+            ? Math.max(0, Math.min(1, item.relevanceScore))
+            : 0.65,
+        matchedFocus: Array.isArray(item.matchedFocus)
+          ? item.matchedFocus
+              .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+              .map((f) => f.trim().slice(0, 120))
+              .slice(0, 16)
+          : [],
+        filteredOut: item.filteredOut === true,
+        filterReason:
+          typeof item.filterReason === "string" && item.filterReason.trim()
+            ? item.filterReason.trim().slice(0, 300)
+            : null,
+      });
+    }
+
+    return yield* library.withDatabase("intelImportRemoteSnapshot", (db) => {
+      db.ensureIntelSeeded();
+      const saved = toUpsert.length > 0 ? db.upsertIntelItems(toUpsert) : [];
+      if (input.brief?.headline?.trim()) {
+        const currentProfile = db.getIntelProfile();
+        const existingBrief = db.getLatestIntelBrief();
+        const nextHeadline = input.brief.headline.trim().slice(0, 400);
+        if (!existingBrief || existingBrief.headline !== nextHeadline) {
+          db.saveIntelBrief({
+            profileRevision: Math.max(currentProfile.revision, input.profileRevision ?? 1),
+            headline: nextHeadline,
+            overviewBullets: Array.isArray(input.brief.overviewBullets)
+              ? input.brief.overviewBullets
+                  .filter((b): b is string => typeof b === "string" && b.trim().length > 0)
+                  .slice(0, 12)
+              : [],
+            itemIds: saved.filter((i) => !i.filteredOut).map((i) => i.id),
+            filteredCount: Math.max(0, Math.floor(input.brief.filteredCount ?? 0)),
+            modelId:
+              typeof input.brief.modelId === "string" && input.brief.modelId.trim()
+                ? input.brief.modelId.trim().slice(0, 240)
+                : "vps-sync",
+          });
+        }
+      }
+      return { importedCount: saved.length };
+    });
+  });
+
   return IntelService.of({
     getBootstrap,
     getLatestBriefDigest,
     refresh,
+    runDailyRefreshIfDue,
+    importRemoteSnapshot,
     upsertPortal,
     togglePortal,
     deletePortal,
@@ -1316,3 +1592,17 @@ const make = Effect.fn("IntelService.make")(function* () {
 });
 
 export const layer = Layer.effect(IntelService, make());
+
+export const dailySchedulerLayer: Layer.Layer<never, never, IntelService> = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const intel = yield* IntelService;
+    yield* Effect.forkScoped(
+      intel.runDailyRefreshIfDue().pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Intel daily auto-refresh failed", { cause: String(cause) }),
+        ),
+        Effect.repeat(Schedule.spaced(Duration.minutes(30))),
+      ),
+    );
+  }),
+);

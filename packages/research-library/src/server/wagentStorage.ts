@@ -156,6 +156,7 @@ export function migrateWagentWindowTables(db: NodeSqlite.DatabaseSync): void {
       saved_entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL,
       saved_to_module_id TEXT REFERENCES study_modules(id) ON DELETE SET NULL,
       sent_to_t3_at TEXT,
+      opened_at TEXT,
       dismissed INTEGER NOT NULL DEFAULT 0
     ) STRICT;
 
@@ -185,6 +186,15 @@ export function migrateWagentWindowTables(db: NodeSqlite.DatabaseSync): void {
       created_at TEXT NOT NULL
     ) STRICT;
   `);
+
+  const intelItemCols = db
+    .prepare("PRAGMA table_info(intel_items)")
+    .all() as unknown as ReadonlyArray<{
+    readonly name: string;
+  }>;
+  if (!intelItemCols.some((col) => col.name === "opened_at")) {
+    db.exec("ALTER TABLE intel_items ADD COLUMN opened_at TEXT");
+  }
 }
 
 function parseJsonOr<T>(raw: string | null | undefined, fallback: T): T {
@@ -1409,6 +1419,7 @@ export function createWagentStorageMethods(deps: {
     readonly saved_entry_id: string | null;
     readonly saved_to_module_id: string | null;
     readonly sent_to_t3_at: string | null;
+    readonly opened_at: string | null;
     readonly dismissed: number;
   }
 
@@ -1432,6 +1443,7 @@ export function createWagentStorageMethods(deps: {
     savedEntryId: row.saved_entry_id,
     savedToModuleId: row.saved_to_module_id,
     sentToT3At: row.sent_to_t3_at,
+    openedAt: row.opened_at,
     dismissed: row.dismissed !== 0,
   });
 
@@ -1441,7 +1453,7 @@ export function createWagentStorageMethods(deps: {
         `SELECT id, portal_id, portal_name, category, title, url, author, published_at,
                 fetched_at, raw_excerpt, digest_bullets_json, why_it_matters, relevance_score,
                 matched_focus_json, filtered_out, filter_reason, saved_entry_id,
-                saved_to_module_id, sent_to_t3_at, dismissed
+                saved_to_module_id, sent_to_t3_at, opened_at, dismissed
          FROM intel_items WHERE id = ?`,
       )
       .get(id) as IntelItemRow | undefined;
@@ -1514,7 +1526,7 @@ export function createWagentStorageMethods(deps: {
     readonly includeDismissed?: boolean | undefined;
     readonly limit?: number | undefined;
   }): ReadonlyArray<IntelItemRecord> => {
-    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 80)));
+    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 120)));
     const conditions: string[] = [];
     const args: Array<string | number> = [];
     if (options?.category) {
@@ -1532,10 +1544,10 @@ export function createWagentStorageMethods(deps: {
         `SELECT id, portal_id, portal_name, category, title, url, author, published_at,
                 fetched_at, raw_excerpt, digest_bullets_json, why_it_matters, relevance_score,
                 matched_focus_json, filtered_out, filter_reason, saved_entry_id,
-                saved_to_module_id, sent_to_t3_at, dismissed
+                saved_to_module_id, sent_to_t3_at, opened_at, dismissed
          FROM intel_items
          ${whereSql}
-         ORDER BY filtered_out ASC, relevance_score DESC, fetched_at DESC
+         ORDER BY filtered_out ASC, CASE WHEN opened_at IS NULL THEN 0 ELSE 1 END ASC, relevance_score DESC, fetched_at DESC
          LIMIT ?`,
       )
       .all(...args) as unknown as ReadonlyArray<IntelItemRow>;
@@ -1548,6 +1560,7 @@ export function createWagentStorageMethods(deps: {
     readonly savedEntryId?: string | null | undefined;
     readonly savedToModuleId?: string | null | undefined;
     readonly markSentToT3?: boolean | undefined;
+    readonly markOpened?: boolean | undefined;
   }): IntelItemRecord => {
     const existing = getIntelItem(input.id);
     if (!existing) {
@@ -1560,12 +1573,22 @@ export function createWagentStorageMethods(deps: {
     const nextSavedToModuleId =
       input.savedToModuleId !== undefined ? input.savedToModuleId : existing.savedToModuleId;
     const nextSentAt = input.markSentToT3 ? timestamp : existing.sentToT3At;
+    const nextOpenedAt = input.markOpened
+      ? (existing.openedAt ?? timestamp)
+      : (existing.openedAt ?? null);
 
     db.prepare(
       `UPDATE intel_items
-       SET dismissed = ?, saved_entry_id = ?, saved_to_module_id = ?, sent_to_t3_at = ?
+       SET dismissed = ?, saved_entry_id = ?, saved_to_module_id = ?, sent_to_t3_at = ?, opened_at = ?
        WHERE id = ?`,
-    ).run(nextDismissed ? 1 : 0, nextSavedEntryId, nextSavedToModuleId, nextSentAt, input.id);
+    ).run(
+      nextDismissed ? 1 : 0,
+      nextSavedEntryId,
+      nextSavedToModuleId,
+      nextSentAt,
+      nextOpenedAt,
+      input.id,
+    );
 
     const updated = getIntelItem(input.id);
     if (!updated) throw new LibraryNotFoundError(input.id);

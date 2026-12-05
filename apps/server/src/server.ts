@@ -934,8 +934,8 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
-  // Polls configured VPS Zhaoxi relay queue so mobile requests execute on Mac AgentHarness.
-  ZhaoxiRelayWorker.layer,
+  // Runs daily Intel collection automatically so unread briefings stay fresh each day.
+  IntelService.dailySchedulerLayer,
 ).pipe(
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
@@ -952,6 +952,10 @@ const layerMakeRoutes = Layer.mergeAll(
     (() => {
       const layerLibrary = LibraryService.layer;
       const layerIntel = IntelService.layer.pipe(Layer.provide(layerLibrary));
+      const layerZhaoxiRelay = ZhaoxiRelayWorker.serviceLayer.pipe(
+        Layer.provide(layerIntel),
+        Layer.provide(layerLibrary),
+      );
       const layerWagent = WagentService.layer.pipe(
         Layer.provide(layerLibrary),
         Layer.provide(layerIntel),
@@ -972,6 +976,7 @@ const layerMakeRoutes = Layer.mergeAll(
       return Layer.mergeAll(
         layerLibrary,
         layerIntel,
+        layerZhaoxiRelay,
         layerWagent,
         layerWagentBotBindings,
         layerWagentRoutines,
