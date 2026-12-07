@@ -69,6 +69,58 @@ describe("wagent window storage & EPUB extraction", () => {
     }
   });
 
+  it("safely migrates a v5 database without intel_items.opened_at to v6", async () => {
+    const tmpDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "wagent-v5-mig-"));
+    const dbPath = NodePath.join(tmpDir, "library.sqlite");
+    try {
+      const legacy = new NodeSqlite.DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE intel_items (
+          id TEXT PRIMARY KEY,
+          dedupe_key TEXT UNIQUE NOT NULL,
+          portal_id TEXT NOT NULL,
+          portal_name TEXT NOT NULL,
+          category TEXT NOT NULL,
+          title TEXT NOT NULL,
+          url TEXT,
+          author TEXT,
+          published_at TEXT,
+          fetched_at TEXT NOT NULL,
+          raw_excerpt TEXT NOT NULL DEFAULT '',
+          digest_bullets_json TEXT NOT NULL DEFAULT '[]',
+          why_it_matters TEXT NOT NULL DEFAULT '',
+          relevance_score REAL NOT NULL DEFAULT 0.5,
+          matched_focus_json TEXT NOT NULL DEFAULT '[]',
+          filtered_out INTEGER NOT NULL DEFAULT 0,
+          filter_reason TEXT,
+          saved_entry_id TEXT,
+          saved_to_module_id TEXT,
+          sent_to_t3_at TEXT,
+          dismissed INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        INSERT INTO intel_items (id, dedupe_key, portal_id, portal_name, category, title, fetched_at)
+        VALUES ('item_legacy', 'legacy:1', 'p1', 'Portal 1', 'paper', 'Legacy Intel Item', '2026-12-01T00:00:00Z');
+        PRAGMA user_version = 5;
+      `);
+      legacy.close();
+
+      const db = openLibraryDatabase({ dbPath });
+      try {
+        const items = db.listIntelItems({ limit: 10 });
+        expect(items).toHaveLength(1);
+        expect(items[0]?.id).toBe("item_legacy");
+        expect(items[0]?.openedAt).toBeNull();
+
+        const opened = db.updateIntelItemState({ id: "item_legacy", markOpened: true });
+        expect(opened.openedAt).toBeTruthy();
+      } finally {
+        db.close();
+      }
+    } finally {
+      await NodeFSP.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("extracts EPUB chapters, stages/publishes .epub blobs, and returns chapters in reading state", async () => {
     const tmpDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "wagent-epub-"));
     const blobsDir = NodePath.join(tmpDir, "blobs");
