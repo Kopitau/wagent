@@ -1401,6 +1401,7 @@ export function createWagentStorageMethods(deps: {
 
   interface IntelItemRow {
     readonly id: string;
+    readonly dedupe_key: string;
     readonly portal_id: string;
     readonly portal_name: string;
     readonly category: string;
@@ -1425,6 +1426,7 @@ export function createWagentStorageMethods(deps: {
 
   const rowToIntelItem = (row: IntelItemRow): IntelItemRecord => ({
     id: row.id,
+    dedupeKey: row.dedupe_key,
     portalId: row.portal_id,
     portalName: row.portal_name,
     category: row.category as IntelCategory,
@@ -1450,7 +1452,7 @@ export function createWagentStorageMethods(deps: {
   const getIntelItem = (id: string): IntelItemRecord | null => {
     const row = db
       .prepare(
-        `SELECT id, portal_id, portal_name, category, title, url, author, published_at,
+        `SELECT id, dedupe_key, portal_id, portal_name, category, title, url, author, published_at,
                 fetched_at, raw_excerpt, digest_bullets_json, why_it_matters, relevance_score,
                 matched_focus_json, filtered_out, filter_reason, saved_entry_id,
                 saved_to_module_id, sent_to_t3_at, opened_at, dismissed
@@ -1541,7 +1543,7 @@ export function createWagentStorageMethods(deps: {
 
     const rows = db
       .prepare(
-        `SELECT id, portal_id, portal_name, category, title, url, author, published_at,
+        `SELECT id, dedupe_key, portal_id, portal_name, category, title, url, author, published_at,
                 fetched_at, raw_excerpt, digest_bullets_json, why_it_matters, relevance_score,
                 matched_focus_json, filtered_out, filter_reason, saved_entry_id,
                 saved_to_module_id, sent_to_t3_at, opened_at, dismissed

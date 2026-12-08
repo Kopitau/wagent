@@ -658,6 +658,7 @@ export interface IntelProfilePatchRecord {
 
 export interface IntelItemRecord {
   readonly id: string;
+  readonly dedupeKey?: string | undefined;
   readonly portalId: string;
   readonly portalName: string;
   readonly category: IntelCategory;

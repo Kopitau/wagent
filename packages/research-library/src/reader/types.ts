@@ -17,6 +17,15 @@ export type ReadingDepthMode = (typeof READING_DEPTH_MODES)[number];
 export const RAIL_LAYOUT_MODES = ["split", "right"] as const;
 export type RailLayoutMode = (typeof RAIL_LAYOUT_MODES)[number];
 
+export const READING_VIEW_MODES = ["original", "translation", "parallel"] as const;
+export type ReadingViewMode = (typeof READING_VIEW_MODES)[number];
+
+export interface TranslationGlossaryEntry {
+  readonly source: string;
+  readonly target: string;
+  readonly language?: string | undefined;
+}
+
 export const WKB_ANNOTATION_KINDS = ["重点", "存疑", "待办", "概念", "深挖", "问"] as const;
 export type WkbAnnotationKind = (typeof WKB_ANNOTATION_KINDS)[number];
 

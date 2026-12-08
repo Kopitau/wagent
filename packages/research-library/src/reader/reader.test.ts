@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   PARAGRAPH_ROLES,
   WKB_ANNOTATION_KINDS,
+  alignParagraphSentences,
   computeParagraphAnchor,
   detectContinuationCandidates,
   extractFigures,
@@ -10,10 +11,16 @@ import {
   extractSections,
   findNextKeyParagraph,
   layoutRailCards,
+  matchGlossaryTermsForText,
   matchReferenceInLibrary,
   parseDeepReadGuideImport,
+  parseTranslationGlossary,
+  removeGlossaryTerm,
   resolveHoverLookup,
   segmentPageToParagraphs,
+  serializeTranslationGlossary,
+  upsertGlossaryTerm,
+  validateTranslationRevision,
 } from "./index.ts";
 
 describe("packages/research-library/reader pure algorithms", () => {
@@ -183,5 +190,52 @@ describe("packages/research-library/reader pure algorithms", () => {
     );
     expect(mdGuide.position.claim).toBe("Paper X-Ray");
     expect(mdGuide.skeleton.moves?.[0]?.keys).toEqual(["p_1_2"]);
+  });
+
+  it("aligns bilingual sentences with protected markers, validates manual edits, and matches glossary terms", () => {
+    const aligned = alignParagraphSentences(
+      "Consider the energy $E = mc^2$ in Fig. 1. It scales smoothly.",
+      "考虑图 1 中的能量 $E = mc^2$。它平滑地缩放。",
+    );
+    expect(aligned.aligned).toBe(true);
+    expect(aligned.sourceSentences).toHaveLength(2);
+    expect(aligned.translationSentences).toHaveLength(2);
+
+    // Merged Chinese translation falls back cleanly to paragraph-level alignment
+    const merged = alignParagraphSentences(
+      "First, $E = mc^2$ holds. Second, momentum is conserved.",
+      "首先能量 $E = mc^2$ 成立，同时动量守恒。",
+    );
+    expect(merged.aligned).toBe(false);
+
+    const invalidEdit = validateTranslationRevision("能量满足 $E = mc^2$。", "能量满足该关系。");
+    expect(invalidEdit.ok).toBe(false);
+    expect(invalidEdit.missingTokens).toEqual(["$E = mc^2$"]);
+
+    const validEdit = validateTranslationRevision(
+      "能量满足 $E = mc^2$。",
+      "体系能量满足 $E = mc^2$。",
+    );
+    expect(validEdit.ok).toBe(true);
+    expect(validEdit.translation).toBe("体系能量满足 $E = mc^2$。");
+
+    let glossary = upsertGlossaryTerm([], {
+      source: "attention",
+      target: "注意力",
+      language: "zh",
+    });
+    glossary = upsertGlossaryTerm(glossary, {
+      source: "self-attention mechanism",
+      target: "自注意力机制",
+      language: "zh",
+    });
+    const roundtrip = parseTranslationGlossary(serializeTranslationGlossary(glossary));
+    const matched = matchGlossaryTermsForText(
+      "The self-attention mechanism computes $attention$ weights cleanly.",
+      roundtrip,
+      "zh",
+    );
+    expect(matched.map((m) => m.target)).toEqual(["自注意力机制"]);
+    expect(removeGlossaryTerm(roundtrip, "attention", "zh")).toHaveLength(1);
   });
 });

@@ -194,6 +194,7 @@ export interface LibraryDatabase {
     readonly payloadJson: string;
     readonly modelId?: string | undefined;
   }) => LibraryReadingInsight;
+  readonly getReadingPreference: (scopeKey: string) => string | null;
   readonly setReadingPreference: (scopeKey: string, valueJson: string) => void;
   readonly getReadingNotesForMcp: (
     input: LibraryMcpReadingNotesInput,
@@ -1776,6 +1777,15 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
       };
     };
 
+    const getReadingPreference = (scopeKey: string): string | null => {
+      const key = scopeKey.trim();
+      if (!key || key.length > 128) return null;
+      const row = db
+        .prepare("SELECT value_json FROM reading_preferences WHERE scope_key = ?")
+        .get(key) as { readonly value_json: string } | undefined;
+      return row?.value_json ?? null;
+    };
+
     const setReadingPreference = (scopeKey: string, valueJson: string): void => {
       const key = scopeKey.trim();
       if (!key || key.length > 128) {
@@ -2454,6 +2464,7 @@ export function openLibraryDatabase(options: OpenLibraryDatabaseOptions): Librar
       upsertReadingQuestion,
       deleteReadingQuestion,
       upsertReadingInsight,
+      getReadingPreference,
       setReadingPreference,
       getReadingNotesForMcp,
       appendNoteIdempotent,

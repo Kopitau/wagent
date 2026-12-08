@@ -502,10 +502,14 @@ export function IntelPage() {
               <Alert variant="warning">
                 <AlertTriangleIcon />
                 <AlertTitle>
-                  <T>
-                    <Var>{needsAttentionPortals.length}</Var> portal(s) need authentication or
-                    configuration
-                  </T>
+                  {needsAttentionPortals.some((p) => p.lastStatus === "needs_login") ? (
+                    <T>
+                      <Var>{needsAttentionPortals.length}</Var> portal(s) need authentication or
+                      configuration
+                    </T>
+                  ) : (
+                    `${needsAttentionPortals.length} 个资讯源本次拉取失败（网络/代理异常或源站不可达）`
+                  )}
                 </AlertTitle>
                 <AlertDescription>
                   <div className="flex w-full flex-wrap items-center justify-between gap-2">

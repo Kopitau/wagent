@@ -9,36 +9,61 @@ import {
 import { normalizeLibraryUrl } from "../validation.ts";
 import { fetchPublicTextDocument, type FetchWebArticleOptions } from "./webFetch.ts";
 
+const FEED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  nbsp: " ",
+  quot: '"',
+  apos: "'",
+  lt: "<",
+  gt: ">",
+  amp: "&",
+  ldquo: "“",
+  rdquo: "”",
+  lsquo: "‘",
+  rsquo: "’",
+  mdash: String.fromCodePoint(0x2014),
+  ndash: String.fromCodePoint(0x2013),
+  hellip: "…",
+  laquo: "«",
+  raquo: "»",
+  middot: "·",
+  bull: "•",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+  times: "×",
+  minus: "−",
+};
+
 function decodeXmlEntities(text: string): string {
-  return text
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gu, "$1")
-    .replace(/&nbsp;/giu, " ")
-    .replace(/&amp;/giu, "&")
-    .replace(/&lt;/giu, "<")
-    .replace(/&gt;/giu, ">")
-    .replace(/&quot;/giu, '"')
-    .replace(/&#39;|&apos;/giu, "'")
-    .replace(/&#x([0-9a-f]+);/giu, (_, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : "";
-    })
-    .replace(/&#(\d+);/gu, (_, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : "";
-    });
+  const decodeOnce = (input: string) =>
+    input
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gu, "$1")
+      .replace(/&#x([0-9a-f]+);/giu, (_, hex: string) => {
+        const code = Number.parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      })
+      .replace(/&#(\d+);/gu, (_, dec: string) => {
+        const code = Number.parseInt(dec, 10);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      })
+      .replace(/&([a-z]+);/giu, (full, name: string) => {
+        const mapped = FEED_HTML_ENTITIES[name.toLowerCase()];
+        return mapped ?? full;
+      });
+  return decodeOnce(decodeOnce(text));
 }
 
 function stripMarkup(raw: string): string {
   return decodeXmlEntities(raw)
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/giu, " ")
+    .replace(/<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>/giu, " ")
+    .replace(/<style\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/style>/giu, " ")
     .replace(/<br\s*\/?>/giu, "\n")
     .replace(/<\/(p|div|li|h[1-6]|blockquote)>/giu, "\n")
-    .replace(/<[^>]+>/gu, " ")
+    .replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/gu, " ")
     .replace(/\r\n/gu, "\n")
     .replace(/[ \t]+\n/gu, "\n")
     .replace(/\n{3,}/gu, "\n\n")

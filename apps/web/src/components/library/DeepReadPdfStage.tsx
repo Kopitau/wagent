@@ -8,6 +8,7 @@ import {
   type PaperFigureItem,
   type PaperParagraphBlock,
   type ReadingDepthMode,
+  type ReadingViewMode,
   type ReferenceEntry,
   type TextSpanBox,
 } from "@t3tools/research-library/reader";
@@ -23,7 +24,9 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
 import { m } from "~/i18n/messages";
+import { observeResize } from "~/lib/observeResize";
 
+import { DeepReadParallelText } from "./DeepReadRichText";
 import { parseParagraphAnalysis, shouldHighlightParagraph } from "./deepreadHelpers";
 
 export interface DeepReadPdfStageProps {
@@ -36,6 +39,7 @@ export interface DeepReadPdfStageProps {
   readonly currentPage: number;
   readonly zoomPct: number;
   readonly depthMode: ReadingDepthMode;
+  readonly readingViewMode?: ReadingViewMode;
   readonly highlightDensity: HighlightDensity;
   readonly paragraphs: ReadonlyArray<PaperParagraphBlock>;
   readonly persistedByAnchor: ReadonlyMap<string, LibraryReadingParagraphContract>;
@@ -75,6 +79,7 @@ export function DeepReadPdfStage({
   currentPage,
   zoomPct,
   depthMode,
+  readingViewMode = "original",
   highlightDensity,
   paragraphs,
   persistedByAnchor,
@@ -93,6 +98,21 @@ export function DeepReadPdfStage({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const textSheetRef = useRef<HTMLDivElement>(null);
+  const [stackedParallel, setStackedParallel] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Tracks text sheet container width for responsive parallel column stacking.
+  useEffect(() => {
+    if (hasPdf) return;
+    const el = textSheetRef.current;
+    if (!el) return;
+    const sync = () => {
+      const next = el.clientWidth > 0 && el.clientWidth < 840;
+      setStackedParallel((prev) => (prev === next ? prev : next));
+    };
+    sync();
+    return observeResize(el, sync);
+  }, [hasPdf]);
 
   const [pdfLoadState, setPdfLoadState] = useState<{
     readonly docKey: string;
@@ -446,7 +466,8 @@ export function DeepReadPdfStage({
       ) : (
         /* Structured text-page reading sheet for non-PDF entries or missing-blob fallback */
         <div
-          className="w-full max-w-2xl p-6"
+          ref={textSheetRef}
+          className={`w-full p-6 ${readingViewMode === "parallel" ? "max-w-4xl" : "max-w-2xl"}`}
           data-deepread="pdf-sheet"
           data-testid="deepread-text-sheet"
           style={{ minHeight: 720 }}
@@ -505,7 +526,16 @@ export function DeepReadPdfStage({
                       </Badge>
                     ) : null}
                   </div>
-                  <p className={block.isHeading ? "font-semibold text-base" : ""}>{block.text}</p>
+                  {block.isHeading ? (
+                    <p className="font-semibold text-base">{block.text}</p>
+                  ) : (
+                    <DeepReadParallelText
+                      readingViewMode={readingViewMode}
+                      sourceText={block.text}
+                      stackedParallel={stackedParallel}
+                      translationText={analysis?.translation}
+                    />
+                  )}
                 </div>
               );
             })}

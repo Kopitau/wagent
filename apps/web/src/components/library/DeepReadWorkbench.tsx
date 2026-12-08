@@ -14,12 +14,22 @@ import {
   type PaperParagraphBlock,
   type RailLayoutMode,
   type ReadingDepthMode,
+  type ReadingViewMode,
   type WkbAnnotationKind,
 } from "@t3tools/research-library/reader";
 import { useNavigate } from "@tanstack/react-router";
 import { msg, T, useGT, Var } from "gt-react";
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { ArrowUpRightIcon, KeyboardIcon, RotateCcwIcon, XIcon } from "lucide-react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 
+import { Button } from "~/components/ui/button";
 import { toastManager } from "~/components/ui/toast";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { m } from "~/i18n/messages";
@@ -39,6 +49,14 @@ import { DeepReadFlowStage } from "./DeepReadFlowStage";
 import { DeepReadMarginRail } from "./DeepReadMarginRail";
 import { DeepReadPanels, type DeepReadPanelTab } from "./DeepReadPanels";
 import { DeepReadPdfStage } from "./DeepReadPdfStage";
+import {
+  DeepReadMediaLightbox,
+  DeepReadRichText,
+  extractEpubAssetBlobUrls,
+  extractFirstMediaFromText,
+  extractInlineReferences,
+  type DeepReadMediaPayload,
+} from "./DeepReadRichText";
 import { DeepReadStructureBar } from "./DeepReadStructureBar";
 import "./deepread.css";
 import {
@@ -156,7 +174,9 @@ export function DeepReadWorkbench({
   const [totalPagesOverride, setTotalPagesOverride] = useState<number | null>(null);
   const [stageHeightPx, setStageHeightPx] = useState<number>(920);
   const [zoomPct, setZoomPct] = useState<number>(100);
-  const [panelOpen, setPanelOpen] = useState<boolean>(true);
+  const [panelOpen, setPanelOpen] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1380 : false,
+  );
   const [activeTab, setActiveTab] = useState<DeepReadPanelTab>("guide");
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(new Set());
@@ -176,6 +196,22 @@ export function DeepReadWorkbench({
   const [wkbBusy, setWkbBusy] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<ProjectId | null>(null);
   const [sendingToThread, setSendingToThread] = useState(false);
+  const [splitSentenceKeys, setSplitSentenceKeys] = useState<ReadonlySet<string>>(new Set());
+  const [epubAssetState, setEpubAssetState] = useState<{
+    readonly entryId: string;
+    readonly urls: ReadonlyMap<string, string>;
+  } | null>(null);
+  const [mediaModal, setMediaModal] = useState<DeepReadMediaPayload | null>(null);
+  const [refPopover, setRefPopover] = useState<{
+    readonly label: string;
+    readonly snippet: string;
+    readonly targetPage?: number | undefined;
+    readonly targetKey?: string | undefined;
+  } | null>(null);
+  const [jumpBackStack, setJumpBackStack] = useState<
+    ReadonlyArray<{ readonly page: number; readonly key: string | null }>
+  >([]);
+  const [showShortcuts, setShowShortcuts] = useState(false);
 
   // Sync persisted physical page once when entry readingState first arrives
   if (readingState && positionInitializedFor !== entry.id) {
@@ -185,10 +221,19 @@ export function DeepReadWorkbench({
     }
   }
 
-  const effectivePrefs = parsePreferences({
+  const rawEffectivePrefs = parsePreferences({
     ...readingState?.preferences,
     ...prefOverrides,
   });
+  const hasExplicitViewPref =
+    Boolean(prefOverrides.readingViewMode) || Boolean(readingState?.preferences?.readingViewMode);
+  const hasPretranslatedParagraphs = (readingState?.paragraphs ?? []).some((p) =>
+    Boolean(parseParagraphAnalysis(p.analysisJson)?.translation?.trim()),
+  );
+  const effectivePrefs =
+    !hasExplicitViewPref && hasPretranslatedParagraphs
+      ? { ...rawEffectivePrefs, readingViewMode: "parallel" as const }
+      : rawEffectivePrefs;
 
   const docPages = buildDocumentPages(entry, readingState?.pages ?? []);
   const totalPages = Math.max(1, totalPagesOverride ?? 0, entry.pageCount, docPages.length);
@@ -291,19 +336,73 @@ export function DeepReadWorkbench({
     handleJumpToPage(nextBlock.physicalPage, nextBlock.key);
   };
 
-  // Global keyboard shortcuts: N / Shift+N for next/prev key paragraph (strictly guarded against IME & inputs)
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Registers DeepRead N / Shift+N reader navigation shortcut with IME and input guard.
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (shouldIgnoreReaderShortcut(event)) return;
-      if (event.key === "n" || event.key === "N") {
-        event.preventDefault();
-        handleNextKeyNavigation(event.shiftKey ? "prev" : "next");
+  const toggleSentenceSplit = (blockKey: string) => {
+    setSplitSentenceKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(blockKey)) next.delete(blockKey);
+      else next.add(blockKey);
+      return next;
+    });
+  };
+
+  const openReferenceLookup = (ref: {
+    readonly label: string;
+    readonly kind: "eq" | "fig" | "cite";
+    readonly num: string;
+  }) => {
+    if (ref.kind === "cite") {
+      const refNum = Number(ref.num.replace(/\D+/gu, ""));
+      const foundRef = structure.references.find((r) => r.index === refNum);
+      if (foundRef) {
+        setRefPopover({
+          label: gt("Reference [{index}]", { index: foundRef.index }),
+          snippet: foundRef.rawText,
+          targetPage: foundRef.physicalPage,
+        });
+        return;
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  });
+    }
+    const escapedNum = ref.num.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const tagRe =
+      ref.kind === "eq"
+        ? new RegExp(`(?:\\\\tag\\{${escapedNum}\\}|\\(${escapedNum}\\))`, "iu")
+        : new RegExp(`(?:图|表|Fig\\.?|Figure|Table)\\s*${escapedNum}\\b`, "iu");
+    const targetBlock =
+      allParagraphs.find((b) => b.key !== activeKey && tagRe.test(b.text)) ??
+      allParagraphs.find((b) => b.key !== activeKey && b.text.includes(ref.num));
+    if (targetBlock) {
+      setRefPopover({
+        label: gt("{label} · p.{page}", { label: ref.label, page: targetBlock.physicalPage }),
+        snippet: targetBlock.text,
+        targetPage: targetBlock.physicalPage,
+        targetKey: targetBlock.key,
+      });
+    } else {
+      setRefPopover({
+        label: ref.label,
+        snippet: gt("No matching definition block found in extracted text for {label}.", {
+          label: ref.label,
+        }),
+      });
+    }
+  };
+
+  const stepSemanticParagraph = (dir: -1 | 1) => {
+    const candidates = currentPageParagraphs.filter((b) => !b.isHeading);
+    if (candidates.length === 0) return;
+    const curIdx = activeKey ? candidates.findIndex((b) => b.key === activeKey) : -1;
+    const nextIdx = curIdx < 0 ? 0 : curIdx + dir;
+    if (nextIdx < 0) {
+      if (currentPage > 1) handleJumpToPage(currentPage - 1);
+      return;
+    }
+    if (nextIdx >= candidates.length) {
+      if (currentPage < totalPages) handleJumpToPage(currentPage + 1);
+      return;
+    }
+    const next = candidates[nextIdx]!;
+    setActiveKey(next.key);
+  };
 
   // Cancel any in-flight AI action if the workbench unmounts
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Aborts in-flight AI reading RPC on unmount so no orphan requests persist.
@@ -350,6 +449,7 @@ export function DeepReadWorkbench({
     readonly label: string;
     readonly action:
       | "analyze_paragraph"
+      | "translate_page"
       | "summary5"
       | "quiz5"
       | "guide"
@@ -358,6 +458,9 @@ export function DeepReadWorkbench({
     readonly physicalPage?: number | undefined;
     readonly anchor?: string | undefined;
     readonly quote?: string | undefined;
+    readonly paragraphs?:
+      | ReadonlyArray<{ readonly anchor: string; readonly text: string }>
+      | undefined;
     readonly figureLabel?: string | undefined;
     readonly question?: string | undefined;
   }) => {
@@ -378,6 +481,9 @@ export function DeepReadWorkbench({
           ...(input.physicalPage !== undefined ? { physicalPage: input.physicalPage } : {}),
           ...(input.anchor ? { anchor: input.anchor } : {}),
           ...(input.quote ? { quote: input.quote } : {}),
+          ...(input.paragraphs && input.paragraphs.length > 0
+            ? { paragraphs: [...input.paragraphs] }
+            : {}),
           ...(input.figureLabel ? { figureLabel: input.figureLabel } : {}),
           ...(input.question ? { question: input.question } : {}),
           ...(modelParams.instanceId ? { instanceId: modelParams.instanceId } : {}),
@@ -433,6 +539,7 @@ export function DeepReadWorkbench({
     readonly marked?: boolean | undefined;
     readonly highlighted?: boolean | undefined;
     readonly wkbKind?: WkbAnnotationKind | undefined;
+    readonly analysisJson?: string | undefined;
   }) => {
     if (!canWrite) return;
     const existing = persistedByAnchor.get(input.block.anchor);
@@ -463,6 +570,7 @@ export function DeepReadWorkbench({
           : existing?.wkbKind
             ? { wkbKind: existing.wkbKind as WkbAnnotationKind }
             : {}),
+        ...(input.analysisJson !== undefined ? { analysisJson: input.analysisJson } : {}),
       },
     });
     if (result._tag === "Failure") {
@@ -476,6 +584,131 @@ export function DeepReadWorkbench({
       });
     }
   };
+
+  // Global keyboard shortcuts (Torto Focus Mode + DeepRead N / Shift+N, strictly guarded against IME & inputs)
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Registers Torto & DeepRead reader keyboard navigation and action shortcuts with IME and input guard.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Alt" && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+        const target = event.target;
+        if (
+          target instanceof HTMLElement &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        const activeBlock =
+          currentPageParagraphs.find((b) => b.key === activeKey) ?? currentPageParagraphs[0];
+        if (activeBlock) {
+          const refs = extractInlineReferences(activeBlock.text);
+          if (refs[0]) {
+            event.preventDefault();
+            if (refPopover) setRefPopover(null);
+            else openReferenceLookup(refs[0]);
+          }
+        }
+        return;
+      }
+
+      if (shouldIgnoreReaderShortcut(event)) return;
+
+      if (event.key === "n" || event.key === "N") {
+        event.preventDefault();
+        handleNextKeyNavigation(event.shiftKey ? "prev" : "next");
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "j") {
+        event.preventDefault();
+        stepSemanticParagraph(1);
+        return;
+      }
+      if (event.key === "ArrowUp" || event.key === "k") {
+        event.preventDefault();
+        stepSemanticParagraph(-1);
+        return;
+      }
+
+      const activeBlock =
+        currentPageParagraphs.find((b) => b.key === activeKey) ??
+        currentPageParagraphs.find((b) => !b.isHeading) ??
+        null;
+      if (!activeBlock) return;
+
+      if (event.key === "1") {
+        event.preventDefault();
+        const persisted = persistedByAnchor.get(activeBlock.anchor);
+        void handleSaveParagraphPatch({
+          block: activeBlock,
+          highlighted: !persisted?.highlighted,
+        });
+        return;
+      }
+      if (event.key === "2") {
+        event.preventDefault();
+        setActiveKey(activeBlock.key);
+        setExpandedKeys((prev) => new Set(prev).add(activeBlock.key));
+        setPanelOpen(true);
+        setActiveTab("notes");
+        return;
+      }
+      if (event.key === "?" || event.key === "m") {
+        event.preventDefault();
+        const persisted = persistedByAnchor.get(activeBlock.anchor);
+        void handleSaveParagraphPatch({
+          block: activeBlock,
+          marked: !persisted?.marked,
+        });
+        return;
+      }
+      if (event.key === "3") {
+        event.preventDefault();
+        toggleSentenceSplit(activeBlock.key);
+        return;
+      }
+      if (event.key === " ") {
+        event.preventDefault();
+        void executeReadingAi({
+          label: gt("Analyzing paragraph {label}...", { label: activeBlock.label }),
+          action: "analyze_paragraph",
+          physicalPage: activeBlock.physicalPage,
+          anchor: activeBlock.anchor,
+          quote: activeBlock.text,
+        });
+        return;
+      }
+      if (event.key === "Tab" && !event.shiftKey) {
+        event.preventDefault();
+        setAskTargetBlock(activeBlock);
+        setPanelOpen(true);
+        setActiveTab("ask");
+        window.setTimeout(() => {
+          document
+            .querySelector<HTMLTextAreaElement>('[data-testid="deepread-ask-input"]')
+            ?.focus();
+        }, 40);
+        return;
+      }
+      if (event.key === "0") {
+        const currentAssetUrls =
+          epubAssetState?.entryId === entry.id ? epubAssetState.urls : undefined;
+        const media = extractFirstMediaFromText(activeBlock.text, (src) =>
+          src.startsWith("epub-asset://")
+            ? (currentAssetUrls?.get(src.slice("epub-asset://".length)) ?? null)
+            : src,
+        );
+        if (media) {
+          event.preventDefault();
+          setMediaModal(media);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   const handleMergeContinuation = async (lead: PaperParagraphBlock, tail: PaperParagraphBlock) => {
     if (!canWrite) return;
@@ -708,11 +941,138 @@ export function DeepReadWorkbench({
     "--dr-rail-width": `${effectivePrefs.railWidth}px`,
   } as CSSProperties;
 
-  const showRails = !effectivePrefs.railCollapsed && !effectivePrefs.focusMode;
   const chapters = readingState?.chapters ?? [];
   const isBookEntry = entry.kind === "epub" || chapters.length > 0;
-  const isPdfEntry = entry.kind === "pdf" && hasPdf && !isBookEntry;
+  const isPdfEntry = entry.kind === "pdf" && !isBookEntry;
+  // Margin annotation rails align to PDF page coordinates; reflowable web/book entries use the clean Torto stage + right drawer.
+  const showRails = isPdfEntry && !effectivePrefs.railCollapsed && !effectivePrefs.focusMode;
+
+  const untranslatedPageBlocks = currentPageParagraphs.filter((block) => {
+    if (block.isHeading) return false;
+    const text = block.text.trim();
+    if (text.length < 16) return false;
+    const persisted = persistedByAnchor.get(block.anchor);
+    const analysis = parseParagraphAnalysis(persisted?.analysisJson);
+    return !analysis?.translation?.trim();
+  });
+
+  const isCurrentPageMostlyEnglish = (() => {
+    const sample = currentPageParagraphs
+      .filter((b) => !b.isHeading)
+      .slice(0, 8)
+      .map((b) => b.text)
+      .join(" ");
+    const latin = (sample.match(/[A-Za-z]/gu) ?? []).length;
+    const cjk = (sample.match(/[\u4e00-\u9fff]/gu) ?? []).length;
+    return latin >= 60 && cjk < latin * 0.25;
+  })();
+
+  const autoTranslatedKeysRef = useRef<Set<string>>(new Set());
+  const manualOriginalEntriesRef = useRef<Set<string>>(new Set());
+
+  const handleTranslateCurrentPage = (targetMode?: ReadingViewMode) => {
+    if (!canWrite || aiBusyLabel !== null) return;
+    if (targetMode) {
+      persistPreference("readingViewMode", targetMode);
+    } else if (effectivePrefs.readingViewMode === "original") {
+      persistPreference("readingViewMode", "parallel");
+    }
+    const pending = untranslatedPageBlocks.slice(0, 32);
+    if (pending.length === 0) {
+      toastManager.add({
+        type: "info",
+        title: m(msg("Current page is already translated")),
+      });
+      return;
+    }
+    void executeReadingAi({
+      label: gt("Translating {count} paragraphs into Chinese...", { count: pending.length }),
+      action: "translate_page",
+      physicalPage: currentPage,
+      paragraphs: pending.map((b) => ({ anchor: b.anchor, text: b.text })),
+    });
+  };
+
+  const handleChangeReadingViewMode = (mode: ReadingViewMode) => {
+    if (mode === "original") {
+      manualOriginalEntriesRef.current.add(entry.id);
+    } else {
+      manualOriginalEntriesRef.current.delete(entry.id);
+    }
+    persistPreference("readingViewMode", mode);
+    if (
+      (mode === "translation" || mode === "parallel") &&
+      canWrite &&
+      aiBusyLabel === null &&
+      untranslatedPageBlocks.length > 0
+    ) {
+      handleTranslateCurrentPage(mode);
+    }
+  };
+
+  const triggerAutoTranslate = useEffectEvent((targetMode: ReadingViewMode) => {
+    handleTranslateCurrentPage(targetMode);
+  });
+
+  // Automatically translate predominantly English articles into Chinese bilingual view on first open.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- auto-triggers one-time page translation when opening an untranslated English article so Chinese readers see translations immediately
+  useEffect(() => {
+    if (isPdfEntry || !canWrite || !readingState || aiBusyLabel !== null) return;
+    if (manualOriginalEntriesRef.current.has(entry.id)) return;
+    if (!isCurrentPageMostlyEnglish || untranslatedPageBlocks.length === 0) return;
+    const key = `${entry.id}:${currentPage}`;
+    if (autoTranslatedKeysRef.current.has(key)) return;
+    autoTranslatedKeysRef.current.add(key);
+    triggerAutoTranslate(
+      effectivePrefs.readingViewMode === "translation" ? "translation" : "parallel",
+    );
+  }, [
+    aiBusyLabel,
+    canWrite,
+    currentPage,
+    effectivePrefs.readingViewMode,
+    entry.id,
+    isCurrentPageMostlyEnglish,
+    isPdfEntry,
+    readingState,
+    untranslatedPageBlocks.length,
+  ]);
   const savedFlowOffset = parseSavedLocationOffset(readingState?.locationJson);
+  const activeEpubUrls =
+    isBookEntry && hasPdf && epubAssetState?.entryId === entry.id ? epubAssetState.urls : undefined;
+  const resolveEpubAssetUrl = (src: string): string | null =>
+    src.startsWith("epub-asset://")
+      ? (activeEpubUrls?.get(src.slice("epub-asset://".length)) ?? null)
+      : src;
+
+  // Unpack embedded EPUB figures into browser Object URLs when viewing an EPUB with an attached blob
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Asynchronously unpacks EPUB image blobs into revocable Object URLs for the current book entry.
+  useEffect(() => {
+    if (!isBookEntry || !hasPdf) return;
+    const controller = new AbortController();
+    let createdUrls: ReadonlyMap<string, string> = new Map();
+    void loadPdfBytesCommand({
+      environmentId,
+      input: {
+        entryId: entry.id,
+        signal: controller.signal,
+        reload: false,
+      },
+    }).then(async (res) => {
+      if (controller.signal.aborted || res._tag === "Failure") return;
+      const urls = await extractEpubAssetBlobUrls(res.value);
+      if (controller.signal.aborted) {
+        for (const u of urls.values()) URL.revokeObjectURL(u);
+        return;
+      }
+      createdUrls = urls;
+      setEpubAssetState({ entryId: entry.id, urls });
+    });
+    return () => {
+      controller.abort();
+      for (const u of createdUrls.values()) URL.revokeObjectURL(u);
+    };
+  }, [entry.id, environmentId, hasPdf, isBookEntry, loadPdfBytesCommand]);
 
   return (
     <div
@@ -729,15 +1089,21 @@ export function DeepReadWorkbench({
         figures={structure.figures}
         focusMode={effectivePrefs.focusMode}
         furthestPage={Math.max(effectivePrefs.furthestPage, currentPage)}
+        isPdfEntry={isPdfEntry}
         layoutMode={effectivePrefs.layoutMode}
         muddiestCount={muddiestCount}
         panelOpen={panelOpen}
         railCollapsed={effectivePrefs.railCollapsed}
+        readingViewMode={effectivePrefs.readingViewMode}
         sections={structure.sections}
         totalPages={totalPages}
+        translatingPage={aiBusyLabel !== null}
+        untranslatedCount={untranslatedPageBlocks.length}
         zoomPct={zoomPct}
+        onCancelTranslate={handleCancelAiAction}
         onChangeDepthMode={(mode: ReadingDepthMode) => persistPreference("depthMode", mode)}
         onChangeLayoutMode={(mode: RailLayoutMode) => persistPreference("layoutMode", mode)}
+        onChangeReadingViewMode={handleChangeReadingViewMode}
         onJumpToPage={handleJumpToPage}
         onNextKeyParagraph={() => handleNextKeyNavigation("next")}
         onOpenMuddiestList={() => {
@@ -752,12 +1118,19 @@ export function DeepReadWorkbench({
         onToggleRailCollapsed={() =>
           persistPreference("railCollapsed", effectivePrefs.railCollapsed ? "false" : "true")
         }
+        onTranslatePage={canWrite ? () => handleTranslateCurrentPage() : undefined}
       />
 
       {/* Main dual-column workbench body */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <div className="min-h-0 flex-1 overflow-auto p-4 scrollbar-gutter-both">
-          <div className="mx-auto flex w-max min-w-full items-start justify-center gap-4">
+        <div className="min-h-0 flex-1 overflow-auto px-4 py-5 sm:px-6 scrollbar-gutter-both">
+          <div
+            className={
+              isPdfEntry
+                ? "mx-auto flex w-max min-w-full items-start justify-center gap-4"
+                : "mx-auto flex w-full items-start justify-center"
+            }
+          >
             {showRails && effectivePrefs.layoutMode === "split" ? (
               <DeepReadMarginRail
                 activeKey={activeKey}
@@ -828,6 +1201,7 @@ export function DeepReadWorkbench({
                 activeKey={activeKey}
                 currentPage={currentPage}
                 depthMode={effectivePrefs.depthMode}
+                readingViewMode={effectivePrefs.readingViewMode}
                 entry={entry}
                 figures={structure.figures}
                 hasPdf={hasPdf}
@@ -876,8 +1250,15 @@ export function DeepReadWorkbench({
                 activeKey={activeKey}
                 persistedByAnchor={persistedByAnchor}
                 highlightDensity={effectivePrefs.highlightDensity}
+                readingViewMode={effectivePrefs.readingViewMode}
                 zoomPct={zoomPct}
                 canWrite={canWrite}
+                focusMode={effectivePrefs.focusMode}
+                splitSentenceKeys={splitSentenceKeys}
+                resolveAssetUrl={resolveEpubAssetUrl}
+                onToggleSentenceSplit={toggleSentenceSplit}
+                onPreviewMedia={setMediaModal}
+                onClickReference={openReferenceLookup}
                 onSelectChapter={(chapterIndex, cfi) => {
                   handleJumpToPage(chapterIndex);
                   if (canWrite) {
@@ -949,8 +1330,15 @@ export function DeepReadWorkbench({
                 persistedByAnchor={persistedByAnchor}
                 highlightDensity={effectivePrefs.highlightDensity}
                 depthMode={effectivePrefs.depthMode}
+                readingViewMode={effectivePrefs.readingViewMode}
                 zoomPct={zoomPct}
                 canWrite={canWrite}
+                focusMode={effectivePrefs.focusMode}
+                splitSentenceKeys={splitSentenceKeys}
+                resolveAssetUrl={resolveEpubAssetUrl}
+                onToggleSentenceSplit={toggleSentenceSplit}
+                onPreviewMedia={setMediaModal}
+                onClickReference={openReferenceLookup}
                 initialOffset={savedFlowOffset}
                 onSelectParagraph={(block) => {
                   setActiveKey(block.key);
@@ -992,6 +1380,9 @@ export function DeepReadWorkbench({
                     quote: block.text,
                   });
                 }}
+                onTranslatePage={canWrite ? () => handleTranslateCurrentPage() : undefined}
+                translatingPage={aiBusyLabel !== null}
+                untranslatedCount={untranslatedPageBlocks.length}
                 onAskParagraph={(block) => {
                   setAskTargetBlock(block);
                   setPanelOpen(true);
@@ -1149,14 +1540,130 @@ export function DeepReadWorkbench({
         ) : null}
       </div>
 
-      {/* Subtle status footer showing current reading goal when set */}
-      {serverPrefs.readingGoal || effectivePrefs.readingGoal ? (
-        <div className="border-t bg-background px-3 py-1 text-2xs text-muted-foreground">
-          <T>
-            Reading goal: <Var>{effectivePrefs.readingGoal}</Var>
-          </T>
+      {/* Jump-back pill when navigating to cross-references */}
+      {jumpBackStack.length > 0 ? (
+        <div className="fixed bottom-9 left-5 z-30 flex items-center gap-1 rounded-full border border-border bg-card/95 px-2.5 py-1 text-xs shadow-md backdrop-blur-xs">
+          <button
+            type="button"
+            onClick={() => {
+              const last = jumpBackStack[jumpBackStack.length - 1]!;
+              setJumpBackStack((prev) => prev.slice(0, -1));
+              handleJumpToPage(last.page, last.key ?? undefined);
+            }}
+            className="flex items-center gap-1 font-medium text-foreground hover:text-primary"
+          >
+            <RotateCcwIcon className="size-3.5 text-primary" />
+            <span>
+              <T>
+                Back to p.<Var>{jumpBackStack[jumpBackStack.length - 1]!.page}</Var>
+              </T>
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-label={gt("Clear jump history")}
+            onClick={() => setJumpBackStack([])}
+            className="ml-1 text-muted-foreground hover:text-foreground"
+          >
+            <XIcon className="size-3" />
+          </button>
         </div>
       ) : null}
+
+      {/* Inline Reference / Formula Preview Popover (Torto Alt / click reference) */}
+      {refPopover ? (
+        <div
+          role="dialog"
+          aria-label={gt("Reference preview")}
+          className="fixed bottom-10 left-1/2 z-40 w-[min(620px,92vw)] -translate-x-1/2 rounded-xl border border-border bg-card p-4 shadow-xl"
+        >
+          <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-primary">{refPopover.label}</span>
+            <div className="flex items-center gap-1.5">
+              {refPopover.targetPage !== undefined ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    const targetPage = refPopover.targetPage!;
+                    const targetKey = refPopover.targetKey;
+                    setJumpBackStack((prev) => [
+                      ...prev.slice(-31),
+                      { page: currentPage, key: activeKey },
+                    ]);
+                    setRefPopover(null);
+                    handleJumpToPage(targetPage, targetKey);
+                  }}
+                >
+                  <ArrowUpRightIcon className="size-3" />
+                  <T>
+                    Jump to p.<Var>{refPopover.targetPage}</Var>
+                  </T>
+                </Button>
+              ) : null}
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label={gt("Close reference preview")}
+                onClick={() => setRefPopover(null)}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+          <div className="max-h-56 overflow-y-auto text-sm leading-relaxed">
+            <DeepReadRichText text={refPopover.snippet} onPreviewMedia={setMediaModal} />
+          </div>
+        </div>
+      ) : null}
+
+      {mediaModal ? (
+        <DeepReadMediaLightbox
+          media={mediaModal}
+          resolveAssetUrl={resolveEpubAssetUrl}
+          onClose={() => setMediaModal(null)}
+          onAskAi={(prompt) => {
+            setAskDraft(prompt);
+            setPanelOpen(true);
+            setActiveTab("ask");
+          }}
+        />
+      ) : null}
+
+      {/* Subtle status footer showing current reading goal + Torto keyboard workflow cheat-bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-background px-3 py-1 text-2xs text-muted-foreground">
+        <div className="truncate">
+          {serverPrefs.readingGoal || effectivePrefs.readingGoal ? (
+            <T>
+              Reading goal: <Var>{effectivePrefs.readingGoal}</Var>
+            </T>
+          ) : (
+            <span>
+              <T>DeepRead · Focus & Formula Mode</T>
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowShortcuts((v) => !v)}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground"
+          >
+            <KeyboardIcon className="size-3" />
+            <span>
+              <T>Shortcuts</T>
+            </span>
+          </button>
+          {showShortcuts ? (
+            <span className="font-mono text-3xs text-foreground/85">
+              <T>
+                ↑/↓ Step · 1 Highlight · ? Confusing · 3 Split · Space AI · Tab Ask · 0 Media · Alt
+                Ref · N NextKey
+              </T>
+            </span>
+          ) : null}
+        </div>
+      </div>
     </div>
   );
 }

@@ -10,6 +10,9 @@ import type {
 } from "@t3tools/contracts";
 import {
   HIGHLIGHT_DENSITIES,
+  removeGlossaryTerm,
+  serializeTranslationGlossary,
+  upsertGlossaryTerm,
   type HighlightDensity,
   type PaperParagraphBlock,
 } from "@t3tools/research-library/reader";
@@ -150,6 +153,9 @@ export function DeepReadPanels({
   // Guide import state
   const [guideImportOpen, setGuideImportOpen] = useState(false);
   const [guideImportText, setGuideImportText] = useState("");
+  const [glossarySource, setGlossarySource] = useState("");
+  const [glossaryTarget, setGlossaryTarget] = useState("");
+  const [glossaryError, setGlossaryError] = useState<string | null>(null);
 
   // Active-recall state for 5-question self-test (write your own answer first, then reveal reference)
   const [recallDrafts, setRecallDrafts] = useState<Readonly<Record<string, string>>>({});
@@ -926,6 +932,28 @@ export function DeepReadPanels({
                     </button>
                   </div>
                 ) : null}
+                <div className="flex flex-wrap items-center gap-1 text-2xs">
+                  {(
+                    [
+                      ["/derive", "请逐步补全当前段落/公式之间的中间数学推导与近似条件："],
+                      [
+                        "/symbols",
+                        "请列出当前段落/公式中全部物理符号的名称、国际单位制量纲与物理意义表：",
+                      ],
+                      ["/intuition", "请跳过代数细节，用物理图像和极限特例解释这一段结论的直觉："],
+                      ["/quiz", "请围绕当前小节核心推导设计 3 道费曼主动回忆测试题："],
+                    ] as const
+                  ).map(([cmd, tmpl]) => (
+                    <button
+                      key={cmd}
+                      type="button"
+                      onClick={() => onChangeAskDraft(tmpl)}
+                      className="rounded-full border border-border/75 bg-muted/40 px-2 py-0.5 font-mono text-muted-foreground transition hover:border-primary/45 hover:text-foreground"
+                    >
+                      {cmd}
+                    </button>
+                  ))}
+                </div>
                 <Textarea
                   aria-label={gt("Ask a question about this document")}
                   data-testid="deepread-ask-input"
@@ -1150,6 +1178,114 @@ export function DeepReadPanels({
                     </Button>
                   ) : null}
                 </div>
+              </section>
+
+              {/* Custom translation glossary (per-language terminology constraint for DeepRead AI) */}
+              <section
+                className="flex flex-col gap-2 rounded-md border p-2.5"
+                data-testid="deepread-glossary-settings"
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="font-semibold text-sm">
+                    <T>Translation glossary</T>
+                  </h2>
+                  <Badge size="sm" variant="outline">
+                    {preferences.translationGlossary.length}
+                  </Badge>
+                </div>
+                <p className="text-2xs text-muted-foreground">
+                  <T>
+                    Custom terms saved here guide future AI paragraph translations while keeping
+                    manual edits intact.
+                  </T>
+                </p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Input
+                    aria-label={gt("Source term")}
+                    placeholder={gt("Source term (e.g. attention)")}
+                    value={glossarySource}
+                    onChange={(event) => {
+                      setGlossarySource(event.target.value);
+                      setGlossaryError(null);
+                    }}
+                  />
+                  <Input
+                    aria-label={gt("Preferred translation")}
+                    placeholder={gt("Target (e.g. 注意力)")}
+                    value={glossaryTarget}
+                    onChange={(event) => {
+                      setGlossaryTarget(event.target.value);
+                      setGlossaryError(null);
+                    }}
+                  />
+                </div>
+                {glossaryError ? (
+                  <p className="text-2xs text-destructive">{glossaryError}</p>
+                ) : null}
+                <Button
+                  disabled={!canWrite}
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    try {
+                      const next = upsertGlossaryTerm(preferences.translationGlossary, {
+                        source: glossarySource,
+                        target: glossaryTarget,
+                        language: "zh",
+                      });
+                      onUpdatePreference("translationGlossary", serializeTranslationGlossary(next));
+                      setGlossarySource("");
+                      setGlossaryTarget("");
+                      setGlossaryError(null);
+                    } catch (err) {
+                      setGlossaryError(err instanceof Error ? err.message : gt("Invalid term."));
+                    }
+                  }}
+                >
+                  <T>Save term</T>
+                </Button>
+                {preferences.translationGlossary.length > 0 ? (
+                  <ul className="max-h-36 space-y-1 overflow-y-auto border-t pt-1.5 text-xs">
+                    {preferences.translationGlossary.map((entry) => (
+                      <li
+                        key={`${entry.language ?? "zh"}:${entry.source}`}
+                        className="flex items-center justify-between gap-2 rounded bg-muted/35 px-2 py-1"
+                      >
+                        <button
+                          className="min-w-0 flex-1 truncate text-left hover:underline"
+                          type="button"
+                          onClick={() => {
+                            setGlossarySource(entry.source);
+                            setGlossaryTarget(entry.target);
+                          }}
+                        >
+                          <span className="font-medium">{entry.source}</span>
+                          <span className="mx-1 text-muted-foreground">→</span>
+                          <span>{entry.target}</span>
+                        </button>
+                        <button
+                          aria-label={gt("Remove glossary term")}
+                          className="text-muted-foreground hover:text-destructive"
+                          disabled={!canWrite}
+                          type="button"
+                          onClick={() => {
+                            const next = removeGlossaryTerm(
+                              preferences.translationGlossary,
+                              entry.source,
+                              entry.language,
+                            );
+                            onUpdatePreference(
+                              "translationGlossary",
+                              serializeTranslationGlossary(next),
+                            );
+                          }}
+                        >
+                          <Trash2Icon className="size-3" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </section>
 
               {/* ima Knowledge Base Settings (dual settings+providers gated) + Search */}

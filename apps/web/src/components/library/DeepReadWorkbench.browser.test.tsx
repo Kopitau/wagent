@@ -233,7 +233,7 @@ vi.mock(import("../../state/library"), (() => {
                     physicalPage: 1,
                     text: [
                       "1. Introduction",
-                      "Surface codes protect quantum information against local errors as shown in Fig. 1 [1].",
+                      "Surface codes protect quantum information against local errors as shown in Fig. 1 [1]. Code distance $d$ determines protection.",
                       "Fig. 1. Logical error rate versus physical error rate across code distances.",
                       "Existing decoders incur quadratic overhead when scaling to large lattices.",
                       "We propose a linear-time neural-assisted surface code decoder.",
@@ -374,7 +374,12 @@ vi.mock(import("../../state/use-atom-command"), (async () => {
               mergedInto: null,
               wkbKind:
                 input.wkbKind !== undefined ? String(input.wkbKind) : (existing?.wkbKind ?? "重点"),
-              analysisJson: existing?.analysisJson ?? null,
+              analysisJson:
+                input.analysisJson !== undefined
+                  ? input.analysisJson === null
+                    ? null
+                    : String(input.analysisJson)
+                  : (existing?.analysisJson ?? null),
               updatedAt: "2026-11-24T00:00:00.000Z",
             };
             mockState.paragraphs = [
@@ -445,6 +450,47 @@ vi.mock(import("../../state/use-atom-command"), (async () => {
               });
               // Cancelled before completion -> persist NOTHING!
               return Exit.fail(Cause.interrupt());
+            }
+            if (input.action === "analyze_paragraph" && input.anchor) {
+              const analysisPayload = {
+                role: "method",
+                importance: 4,
+                summary: "介绍表面码及其局域纠错特性。",
+                points: ["见 Fig. 1 [1] 中的编码保护机制。"],
+                explanation: "表面码通过拓扑纠错抵御局域误差。",
+                translation: "表面码在 Fig. 1 [1] 中保护量子信息。码距 $d$ 决定保护能力。",
+                keySentence:
+                  "Surface codes protect quantum information against local errors as shown in Fig. 1 [1].",
+              };
+              const nextParagraph: LibraryReadingParagraphContract = {
+                entryId: String(input.entryId),
+                physicalPage: Number(input.physicalPage ?? 1),
+                anchor: String(input.anchor),
+                blobSha256: null,
+                anchorAlgoVersion: 1,
+                quote: String(input.quote ?? ""),
+                note: "",
+                marked: false,
+                highlighted: false,
+                highlightColor: "",
+                hidden: false,
+                mergedInto: null,
+                wkbKind: "重点",
+                analysisJson: JSON.stringify(analysisPayload),
+                updatedAt: "2026-11-24T00:00:00.000Z",
+              };
+              mockState.paragraphs = [
+                ...mockState.paragraphs.filter((p) => p.anchor !== nextParagraph.anchor),
+                nextParagraph,
+              ];
+              libMod.__notifyDeepRead();
+              return Exit.succeed({
+                action: input.action,
+                route: "direct_api",
+                modelId: "tg-openai/gpt-4o-mini",
+                payloadJson: JSON.stringify(analysisPayload),
+                paragraph: nextParagraph,
+              });
             }
             return Exit.succeed({
               action: input.action,
@@ -596,6 +642,77 @@ it("renders dual-column non-overlapping rails, explicit click-expand, muddiest w
         "Updating ima settings requires both settings and provider management permissions.",
       ),
     )
+    .toBeVisible();
+
+  await rendered.unmount();
+});
+
+it("supports translation glossary settings, manual translation revision with token guard & undo, and Original/Translation/Parallel views", async () => {
+  mockState.reset();
+
+  const rendered = await render(
+    <RegistryProvider>
+      <div className="flex h-dvh w-screen flex-col">
+        <DeepReadWorkbench environmentId={ENV_A} entry={sampleEntry} />
+      </div>
+    </RegistryProvider>,
+  );
+
+  // 1. Add a custom translation glossary term in Settings
+  await userEvent.click(page.getByTestId("deepread-tab-settings"));
+  const glossarySection = page.getByTestId("deepread-glossary-settings");
+  await expect.element(glossarySection).toBeVisible();
+  await userEvent.fill(glossarySection.getByLabelText("Source term"), "surface code");
+  await userEvent.fill(glossarySection.getByLabelText("Preferred translation"), "表面码");
+  await userEvent.click(glossarySection.getByRole("button", { name: "Save term" }));
+  expect(mockState.preferences.translationGlossary ?? "").toContain("表面码");
+
+  // 2. Analyze paragraph p_0_1 to populate AI translation with Fig. 1 [1]
+  await userEvent.click(page.getByTestId("deepread-card-toggle-p_0_1"));
+  const card = page.getByTestId("deepread-card-p_0_1");
+  await userEvent.click(card.getByRole("button", { name: "More card actions" }));
+  await userEvent.click(card.getByRole("button", { name: "AI analyze" }));
+  await expect.element(card.getByRole("button", { name: "Revise" })).toBeVisible();
+
+  // 3. Switch reading view to Translation & Parallel, verify sentence spans
+  const viewToggle = page.getByTestId("deepread-reading-view-toggle");
+  await expect.element(viewToggle).toBeVisible();
+  await userEvent.click(viewToggle.getByRole("button", { name: "Translation" }));
+  await expect.element(page.getByText(/表面码在 Fig\. 1/)).toBeVisible();
+
+  await userEvent.click(viewToggle.getByRole("button", { name: "Parallel" }));
+  await expect
+    .poll(() => document.querySelectorAll('[data-deepread="parallel-block"]').length)
+    .toBeGreaterThan(0);
+  await expect
+    .poll(() => document.querySelectorAll("[data-parallel-sentence]").length)
+    .toBeGreaterThan(0);
+
+  // 4. Revise translation in margin rail: missing protected token blocks save with warning, valid edit marks Edited, Undo restores original
+  await userEvent.click(card.getByRole("button", { name: "Revise" }));
+  const draft = page.getByTestId("deepread-translation-draft-p_0_1");
+  await userEvent.fill(draft, "表面码可有效纠错。");
+  await userEvent.click(card.getByRole("button", { name: "Save & reflow" }));
+  await expect.element(card.getByText(/Missing protected token\(s\)/i)).toBeVisible();
+
+  await userEvent.fill(
+    draft,
+    "修订译文：表面码在 Fig. 1 [1] 中保护量子信息。码距 $d$ 决定保护上限。",
+  );
+  await userEvent.click(card.getByRole("button", { name: "Save & reflow" }));
+  await expect.element(card.getByText("Edited", { exact: true })).toBeVisible();
+  await expect.element(card.getByText(/修订译文：表面码在 Fig\. 1 \[1\]/)).toBeVisible();
+  await expect
+    .element(
+      page.getByTestId("deepread-text-block-p_0_1").getByText(/修订译文：表面码在 Fig\. 1 \[1\]/),
+    )
+    .toBeVisible();
+
+  await userEvent.click(card.getByRole("button", { name: "Undo" }));
+  await expect.element(card.getByText("Edited", { exact: true })).not.toBeInTheDocument();
+  await expect.element(card.getByText(/码距 \$d\$ 决定保护能力/)).toBeVisible();
+  await expect
+    .element(page.getByTestId("deepread-text-block-p_0_1").getByText(/决定保护能力/))
     .toBeVisible();
 
   await rendered.unmount();

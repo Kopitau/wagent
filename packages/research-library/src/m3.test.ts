@@ -6,7 +6,13 @@ import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { LibrarySsrfRejectedError, LibraryValidationError } from "./errors.ts";
-import { fetchFeedItems, openLibraryDatabase, parseFeedXml } from "./server/libraryServer.ts";
+import {
+  buildMinimalEpubBuffer,
+  extractEpubFromBuffer,
+  fetchFeedItems,
+  openLibraryDatabase,
+  parseFeedXml,
+} from "./server/libraryServer.ts";
 
 const tempDirs: string[] = [];
 
@@ -156,5 +162,26 @@ describe("research-library M3 feeds, deduplication, pause, and daily AI budget",
     } finally {
       db.close();
     }
+  });
+
+  it("preserves EPUB figures and HTML tables as Markdown blocks during extraction", () => {
+    const epubBuf = buildMinimalEpubBuffer({
+      title: "Electrodynamics Sample",
+      chapters: [
+        {
+          title: "Chapter 1",
+          html: `<p>Introductory paragraph.</p>
+<figure><img src="images/fig1.png" alt=""/><figcaption>Figure 1.1 Dipole field</figcaption></figure>
+<table><tr><th>Quantity</th><th>Symbol</th></tr><tr><td>Field |E|</td><td>$\\boldsymbol{E}$</td></tr></table>`,
+        },
+      ],
+    });
+    const extracted = extractEpubFromBuffer(epubBuf);
+    expect(extracted.chapters).toHaveLength(1);
+    const chapterText = extracted.chapters[0]!.text;
+    expect(chapterText).toContain("![Figure 1.1 Dipole field](epub-asset://OEBPS/images/fig1.png)");
+    expect(chapterText).toContain("| Quantity | Symbol |");
+    expect(chapterText).toContain("| --- | --- |");
+    expect(chapterText).toContain("| Field \\|E\\| | $\\boldsymbol{E}$ |");
   });
 });

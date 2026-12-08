@@ -17,7 +17,7 @@ const ZIP_CENTRAL_DIR_MAGIC = 0x02014b50;
 const ZIP_EOCD_MAGIC = 0x06054b50;
 const MAX_ZIP_COMMENT_BYTES = 65_535;
 const MAX_EPUB_ARCHIVE_ENTRIES = 2_000;
-const MAX_EPUB_UNCOMPRESSED_BYTES = 30 * 1024 * 1024;
+const MAX_EPUB_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 const MAX_CHAPTER_TEXT_CHARS = 180_000;
 
 interface ZipCentralEntry {
@@ -245,7 +245,63 @@ function parseNavXhtmlLabels(navXml: string, navDir: string): Map<string, string
   return labels;
 }
 
-function extractChapterTitleAndText(xhtml: string): {
+function cleanInlineCellText(rawHtml: string, chapterDir: string): string {
+  const withInlineImages = rawHtml.replace(/<img\b([^>]*?)\/?>/giu, (_, attrs: string) => {
+    const srcAttr = extractXmlAttr(attrs, "src");
+    const mdSrc = srcAttr ? resolveImgMarkdownSrc(chapterDir, srcAttr) : null;
+    if (!mdSrc) return "";
+    const altAttr = (extractXmlAttr(attrs, "alt") ?? "").replace(/[[\]\r\n|]+/gu, " ").trim();
+    return ` ![${altAttr}](${mdSrc}) `;
+  });
+  const withoutTags = withInlineImages.replace(/<br\s*\/?>/giu, " ").replace(/<[^>]+>/gu, "");
+  return decodeXmlEntities(withoutTags).replace(/\s+/gu, " ").trim().replace(/\|/gu, "\\|");
+}
+
+function htmlTableToMarkdownBlock(tableInnerHtml: string, chapterDir: string): string {
+  const rows: string[][] = [];
+  const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/giu;
+  let trMatch: RegExpExecArray | null;
+  while ((trMatch = trRegex.exec(tableInnerHtml)) !== null) {
+    const rowHtml = trMatch[1] ?? "";
+    const cells: string[] = [];
+    const cellRegex = /<(?:th|td)\b[^>]*>([\s\S]*?)<\/(?:th|td)>/giu;
+    let cellMatch: RegExpExecArray | null;
+    while ((cellMatch = cellRegex.exec(rowHtml)) !== null) {
+      cells.push(cleanInlineCellText(cellMatch[1] ?? "", chapterDir));
+    }
+    if (cells.some((c) => c.length > 0)) {
+      rows.push(cells);
+    }
+  }
+  if (rows.length === 0) return "";
+  const colCount = Math.max(...rows.map((r) => r.length));
+  if (colCount === 0) return "";
+  const padRow = (r: ReadonlyArray<string>) => {
+    const padded = [...r];
+    while (padded.length < colCount) padded.push("");
+    return `| ${padded.join(" | ")} |`;
+  };
+  const headerLine = padRow(rows[0]!);
+  const sepLine = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const bodyLines = rows.slice(1).map(padRow);
+  return `\n\n${[headerLine, sepLine, ...bodyLines].join("\n")}\n\n`;
+}
+
+function resolveImgMarkdownSrc(chapterDir: string, rawSrc: string): string | null {
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return null;
+  if (/^(?:https?:\/\/|data:image\/)/iu.test(trimmed)) {
+    return trimmed.replace(/\s+/gu, "%20");
+  }
+  const resolved = resolveRelativeArchiveHref(chapterDir, trimmed);
+  if (!resolved) return null;
+  return `epub-asset://${resolved.replace(/\s+/gu, "%20")}`;
+}
+
+function extractChapterTitleAndText(
+  xhtml: string,
+  chapterDir = "",
+): {
   readonly headingTitle: string | null;
   readonly text: string;
 } {
@@ -275,7 +331,50 @@ function extractChapterTitleAndText(xhtml: string): {
     }
   }
 
-  const withMarkdownBlocks = stripped
+  // Protect converted Markdown image & pipe-table blocks with placeholders before stripping remaining HTML tags
+  const preservedBlocks: string[] = [];
+  const stashBlock = (blockMd: string): string => {
+    const idx = preservedBlocks.length;
+    preservedBlocks.push(blockMd);
+    return `\n\n@@EPUBMD_BLOCK_${idx}@@\n\n`;
+  };
+
+  // Convert HTML tables FIRST (preserving any <img> inside table cells as inline ![alt](epub-asset://...)),
+  // then convert standalone <figure> and <img> elements.
+  const withFiguresAndTables = stripped
+    .replace(/<table\b[^>]*>([\s\S]*?)<\/table>/giu, (_, tableInner: string) => {
+      const mdTable = htmlTableToMarkdownBlock(tableInner, chapterDir).trim();
+      return mdTable ? stashBlock(mdTable) : "";
+    })
+    .replace(/<figure\b[^>]*>([\s\S]*?)<\/figure>/giu, (full, inner: string) => {
+      const imgMatches = [...inner.matchAll(/<img\b([^>]*?)\/?>/giu)];
+      if (imgMatches.length === 0) return full;
+      const capMatch = /<figcaption\b[^>]*>([\s\S]*?)<\/figcaption>/iu.exec(inner);
+      const capText = capMatch?.[1]
+        ? decodeXmlEntities(capMatch[1].replace(/<[^>]+>/gu, ""))
+            .replace(/\s+/gu, " ")
+            .trim()
+        : "";
+      const blocks: string[] = [];
+      for (const m of imgMatches) {
+        const srcAttr = extractXmlAttr(m[1] ?? "", "src");
+        const mdSrc = srcAttr ? resolveImgMarkdownSrc(chapterDir, srcAttr) : null;
+        if (!mdSrc) continue;
+        const altAttr = (extractXmlAttr(m[1] ?? "", "alt") ?? "").trim();
+        const finalAlt = (altAttr || capText).replace(/[[\]\r\n]+/gu, " ").trim();
+        blocks.push(stashBlock(`![${finalAlt}](${mdSrc})`));
+      }
+      return blocks.length > 0 ? blocks.join("\n\n") : full;
+    })
+    .replace(/<img\b([^>]*?)\/?>/giu, (_, attrs: string) => {
+      const srcAttr = extractXmlAttr(attrs, "src");
+      const mdSrc = srcAttr ? resolveImgMarkdownSrc(chapterDir, srcAttr) : null;
+      if (!mdSrc) return "";
+      const altAttr = (extractXmlAttr(attrs, "alt") ?? "").replace(/[[\]\r\n]+/gu, " ").trim();
+      return stashBlock(`![${altAttr}](${mdSrc})`);
+    });
+
+  const withMarkdownBlocks = withFiguresAndTables
     .replace(/<h1\b[^>]*>([\s\S]*?)<\/h1>/giu, "\n\n# $1\n\n")
     .replace(/<h2\b[^>]*>([\s\S]*?)<\/h2>/giu, "\n\n## $1\n\n")
     .replace(/<h3\b[^>]*>([\s\S]*?)<\/h3>/giu, "\n\n### $1\n\n")
@@ -285,6 +384,10 @@ function extractChapterTitleAndText(xhtml: string): {
     .replace(/<[^>]+>/gu, "");
 
   const decoded = decodeXmlEntities(withMarkdownBlocks)
+    .replace(
+      /@@EPUBMD_BLOCK_(\d+)@@/gu,
+      (_, rawIdx: string) => preservedBlocks[Number(rawIdx)] ?? "",
+    )
     .replace(/\u0000/gu, "")
     .replace(/[ \t]+\n/gu, "\n")
     .replace(/\n{3,}/gu, "\n\n")
@@ -410,7 +513,14 @@ export function extractEpubFromBuffer(bytes: Buffer): LibraryExtractedEpub {
     }
     const rawBytes = files.get(item.resolvedPath);
     if (!rawBytes) continue;
-    const { headingTitle, text } = extractChapterTitleAndText(rawBytes.toString("utf8"));
+    const chapterDir =
+      NodePath.posix.dirname(item.resolvedPath) === "."
+        ? ""
+        : NodePath.posix.dirname(item.resolvedPath);
+    const { headingTitle, text } = extractChapterTitleAndText(
+      rawBytes.toString("utf8"),
+      chapterDir,
+    );
     if (text.trim().length === 0) continue;
 
     const chapterIndex = chapters.length + 1;

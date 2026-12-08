@@ -13,6 +13,7 @@ import {
   formatBlockLabel,
   PARAGRAPH_ROLE_STYLES,
   parseBlockKey,
+  parseTranslationGlossary,
   type DeepReadGuide,
   type HighlightDensity,
   type PaperFigureItem,
@@ -21,7 +22,9 @@ import {
   type RailLayoutMode,
   type ReadingDepthMode,
   type ReadingSection,
+  type ReadingViewMode,
   type ReferenceEntry,
+  type TranslationGlossaryEntry,
 } from "@t3tools/research-library/reader";
 
 export interface ParsedParagraphAnalysis {
@@ -32,6 +35,8 @@ export interface ParsedParagraphAnalysis {
   readonly explanation: string;
   readonly translation: string;
   readonly keySentence?: string | undefined;
+  readonly manual?: boolean | undefined;
+  readonly translationRevisions?: ReadonlyArray<string> | undefined;
 }
 
 export interface ParsedSummary5 {
@@ -61,6 +66,7 @@ export interface ParsedFigureExplain {
 export interface DeepReadPreferencesState {
   readonly depthMode: ReadingDepthMode;
   readonly layoutMode: RailLayoutMode;
+  readonly readingViewMode: ReadingViewMode;
   readonly highlightDensity: HighlightDensity;
   readonly cardFontSize: number;
   readonly railWidth: number;
@@ -69,6 +75,7 @@ export interface DeepReadPreferencesState {
   readonly focusMode: boolean;
   readonly readingGoal: string;
   readonly furthestPage: number;
+  readonly translationGlossary: ReadonlyArray<TranslationGlossaryEntry>;
 }
 
 function safeJsonParse(raw: string | null | undefined): unknown {
@@ -97,7 +104,10 @@ export function parsePreferences(
   const depthMode: ReadingDepthMode =
     depthRaw === "highlights" || depthRaw === "margins" ? depthRaw : "full";
   const layoutRaw = unwrapPrefValue(rawPrefs.layoutMode);
-  const layoutMode: RailLayoutMode = layoutRaw === "right" ? "right" : "split";
+  const layoutMode: RailLayoutMode = layoutRaw === "split" ? "split" : "right";
+  const viewRaw = unwrapPrefValue(rawPrefs.readingViewMode);
+  const readingViewMode: ReadingViewMode =
+    viewRaw === "translation" || viewRaw === "parallel" ? viewRaw : "original";
   const densityRaw = unwrapPrefValue(rawPrefs.highlightDensity);
   const highlightDensity: HighlightDensity =
     densityRaw === "off" || densityRaw === "low" || densityRaw === "high" ? densityRaw : "medium";
@@ -116,6 +126,7 @@ export function parsePreferences(
   return {
     depthMode,
     layoutMode,
+    readingViewMode,
     highlightDensity,
     cardFontSize,
     railWidth,
@@ -124,6 +135,7 @@ export function parsePreferences(
     focusMode: unwrapPrefValue(rawPrefs.focusMode) === "true",
     readingGoal: unwrapPrefValue(rawPrefs.readingGoal) ?? "",
     furthestPage,
+    translationGlossary: parseTranslationGlossary(rawPrefs.translationGlossary),
   };
 }
 
@@ -145,6 +157,10 @@ export function parseParagraphAnalysis(
   const explanation = typeof raw.explanation === "string" ? raw.explanation : "";
   const translation = typeof raw.translation === "string" ? raw.translation : "";
   const keySentence = typeof raw.keySentence === "string" ? raw.keySentence : undefined;
+  const manual = raw.manual === true ? true : undefined;
+  const translationRevisions = Array.isArray(raw.translationRevisions)
+    ? raw.translationRevisions.filter((item): item is string => typeof item === "string")
+    : undefined;
   return {
     role,
     importance: imp,
@@ -153,7 +169,41 @@ export function parseParagraphAnalysis(
     explanation,
     translation,
     ...(keySentence ? { keySentence } : {}),
+    ...(manual ? { manual } : {}),
+    ...(translationRevisions && translationRevisions.length > 0 ? { translationRevisions } : {}),
   };
+}
+
+/** Builds an updated `analysisJson` string for manual translation edits or single-step undo. */
+export function buildRevisedAnalysisJson(
+  existingAnalysisJson: string | null | undefined,
+  nextTranslation: string,
+  options?: { readonly undo?: boolean },
+): string | null {
+  const parsed = safeJsonParse(existingAnalysisJson);
+  if (!parsed || typeof parsed !== "object") return null;
+  const obj = { ...(parsed as Record<string, unknown>) };
+  const currentTranslation = typeof obj.translation === "string" ? obj.translation : "";
+  const history = Array.isArray(obj.translationRevisions)
+    ? obj.translationRevisions.filter((item): item is string => typeof item === "string")
+    : [];
+  if (options?.undo) {
+    if (history.length === 0) return null;
+    const restored = history[history.length - 1]!;
+    const remaining = history.slice(0, -1);
+    obj.translation = restored;
+    obj.manual = remaining.length > 0;
+    if (remaining.length > 0) obj.translationRevisions = remaining;
+    else delete obj.translationRevisions;
+    return JSON.stringify(obj);
+  }
+  const trimmed = nextTranslation.trim();
+  if (!trimmed || trimmed === currentTranslation) return null;
+  const nextHistory = currentTranslation ? [...history.slice(-9), currentTranslation] : history;
+  obj.translation = trimmed;
+  obj.manual = true;
+  if (nextHistory.length > 0) obj.translationRevisions = nextHistory;
+  return JSON.stringify(obj);
 }
 
 export function parseGuideInsight(

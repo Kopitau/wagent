@@ -219,6 +219,7 @@ export type LibraryReadingModelRoute = typeof LibraryReadingModelRoute.Type;
 
 export const LibraryReadingAiActionKind = Schema.Literals([
   "analyze_paragraph",
+  "translate_page",
   "summary5",
   "quiz5",
   "guide",
@@ -388,14 +389,22 @@ export const LibraryListReadingModelsResult = Schema.Struct({
 });
 export type LibraryListReadingModelsResult = typeof LibraryListReadingModelsResult.Type;
 
+export const LibraryRunReadingAiActionParagraphInput = Schema.Struct({
+  anchor: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  text: Schema.String.check(Schema.isMaxLength(8_000)),
+});
+
 export const LibraryRunReadingAiActionInput = Schema.Struct({
   entryId: LibraryEntryId,
   action: LibraryReadingAiActionKind,
   physicalPage: Schema.optional(PositiveInt),
   anchor: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
   quote: Schema.optional(Schema.String.check(Schema.isMaxLength(8_000))),
+  paragraphs: Schema.optional(
+    Schema.Array(LibraryRunReadingAiActionParagraphInput).check(Schema.isMaxLength(32)),
+  ),
   figureLabel: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
-  question: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4_000))),
+  question: Schema.optional(Schema.String.check(Schema.isMaxLength(4_000))),
   questionId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
   instanceId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
   model: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
@@ -409,6 +418,7 @@ export const LibraryRunReadingAiActionResult = Schema.Struct({
   modelId: Schema.String.check(Schema.isMaxLength(240)),
   payloadJson: Schema.String,
   paragraph: Schema.optional(LibraryReadingParagraphContract),
+  paragraphs: Schema.optional(Schema.Array(LibraryReadingParagraphContract)),
   question: Schema.optional(LibraryReadingQuestionContract),
   insight: Schema.optional(LibraryReadingInsightContract),
 });

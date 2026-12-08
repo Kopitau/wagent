@@ -1,7 +1,9 @@
 import type { LibraryReadingParagraphContract } from "@t3tools/contracts";
 import {
+  extractProtectedTokens,
   layoutRailCards,
   PARAGRAPH_ROLE_STYLES,
+  validateTranslationRevision,
   WKB_ANNOTATION_KINDS,
   type ContinuationCandidate,
   type PaperParagraphBlock,
@@ -19,6 +21,8 @@ import {
   Link2Icon,
   MessageSquareIcon,
   MoreHorizontalIcon,
+  PencilIcon,
+  RotateCcwIcon,
   StickyNoteIcon,
 } from "lucide-react";
 import { useState } from "react";
@@ -27,7 +31,11 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Textarea } from "~/components/ui/textarea";
 
-import { parseFigureExplainJson, parseParagraphAnalysis } from "./deepreadHelpers";
+import {
+  buildRevisedAnalysisJson,
+  parseFigureExplainJson,
+  parseParagraphAnalysis,
+} from "./deepreadHelpers";
 
 export interface DeepReadMarginRailProps {
   readonly side: "left" | "right";
@@ -53,6 +61,7 @@ export interface DeepReadMarginRailProps {
     readonly marked?: boolean | undefined;
     readonly highlighted?: boolean | undefined;
     readonly wkbKind?: WkbAnnotationKind | undefined;
+    readonly analysisJson?: string | undefined;
   }) => void;
   readonly onExplainFigure: (block: PaperParagraphBlock) => void;
   readonly onMergeContinuation: (lead: PaperParagraphBlock, tail: PaperParagraphBlock) => void;
@@ -86,6 +95,9 @@ export function DeepReadMarginRail({
   const gt = useGT();
   const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
+  const [editingTranslationKey, setEditingTranslationKey] = useState<string | null>(null);
+  const [translationDraft, setTranslationDraft] = useState("");
+  const [translationError, setTranslationError] = useState<string | null>(null);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   const [translationOpenKeys, setTranslationOpenKeys] = useState<ReadonlySet<string>>(new Set());
 
@@ -93,7 +105,10 @@ export function DeepReadMarginRail({
   const placements: ReadonlyArray<RailCardPlacement> = layoutRailCards(
     visibleBlocks.map((block) => {
       const isExpanded =
-        keepExpanded || expandedKeys.has(block.key) || editingNoteKey === block.key;
+        keepExpanded ||
+        expandedKeys.has(block.key) ||
+        editingNoteKey === block.key ||
+        editingTranslationKey === block.key;
       return {
         key: block.key,
         side,
@@ -310,14 +325,134 @@ export function DeepReadMarginRail({
 
                 {analysis?.translation ? (
                   <div>
-                    <Button size="xs" variant="ghost" onClick={() => toggleTranslation(block.key)}>
-                      {translationOpenKeys.has(block.key) ? (
-                        <T>Hide translation</T>
-                      ) : (
-                        <T>Show serif translation</T>
-                      )}
-                    </Button>
-                    {translationOpenKeys.has(block.key) ? (
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <div className="flex items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => toggleTranslation(block.key)}
+                        >
+                          {translationOpenKeys.has(block.key) ? (
+                            <T>Hide translation</T>
+                          ) : (
+                            <T>Show serif translation</T>
+                          )}
+                        </Button>
+                        {analysis.manual ? (
+                          <Badge size="sm" variant="secondary">
+                            <T>Edited</T>
+                          </Badge>
+                        ) : null}
+                      </div>
+                      {canWrite ? (
+                        <div className="flex items-center gap-1">
+                          {(analysis.translationRevisions?.length ?? 0) > 0 ? (
+                            <Button
+                              size="xs"
+                              title={gt("Undo last translation edit")}
+                              variant="ghost"
+                              onClick={() => {
+                                const nextJson = buildRevisedAnalysisJson(
+                                  persisted?.analysisJson,
+                                  "",
+                                  { undo: true },
+                                );
+                                if (nextJson) {
+                                  onSaveParagraphPatch({ block, analysisJson: nextJson });
+                                  setEditingTranslationKey(null);
+                                  setTranslationError(null);
+                                }
+                              }}
+                            >
+                              <RotateCcwIcon className="size-3" />
+                              <T>Undo</T>
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="xs"
+                            title={gt("Edit translation")}
+                            variant="ghost"
+                            onClick={() => {
+                              setEditingTranslationKey(block.key);
+                              setTranslationDraft(analysis.translation);
+                              setTranslationError(null);
+                              setTranslationOpenKeys((prev) => new Set(prev).add(block.key));
+                            }}
+                          >
+                            <PencilIcon className="size-3" />
+                            <T>Revise</T>
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                    {editingTranslationKey === block.key ? (
+                      <div className="mt-1.5 flex flex-col gap-1.5">
+                        {(() => {
+                          const protectedTokens = extractProtectedTokens(analysis.translation);
+                          return protectedTokens.length > 0 ? (
+                            <p className="text-2xs text-muted-foreground">
+                              <T>Keep protected tokens: </T>
+                              <span className="font-mono">{protectedTokens.join(" · ")}</span>
+                            </p>
+                          ) : null;
+                        })()}
+                        <Textarea
+                          aria-label={gt("Manual translation revision")}
+                          data-testid={`deepread-translation-draft-${block.key}`}
+                          rows={3}
+                          value={translationDraft}
+                          onChange={(event) => {
+                            setTranslationDraft(event.target.value);
+                            setTranslationError(null);
+                          }}
+                        />
+                        {translationError ? (
+                          <p className="text-2xs text-destructive">{translationError}</p>
+                        ) : null}
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            onClick={() => {
+                              const checked = validateTranslationRevision(
+                                analysis.translation,
+                                translationDraft,
+                              );
+                              if (!checked.ok) {
+                                setTranslationError(
+                                  checked.missingTokens.length > 0
+                                    ? gt("Missing protected token(s): {tokens}", {
+                                        tokens: checked.missingTokens.join(", "),
+                                      })
+                                    : gt("Translation cannot be empty."),
+                                );
+                                return;
+                              }
+                              const nextJson = buildRevisedAnalysisJson(
+                                persisted?.analysisJson,
+                                checked.translation,
+                              );
+                              if (nextJson) {
+                                onSaveParagraphPatch({ block, analysisJson: nextJson });
+                              }
+                              setEditingTranslationKey(null);
+                              setTranslationError(null);
+                            }}
+                          >
+                            <T>Save & reflow</T>
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => {
+                              setEditingTranslationKey(null);
+                              setTranslationError(null);
+                            }}
+                          >
+                            <T>Cancel</T>
+                          </Button>
+                        </div>
+                      </div>
+                    ) : translationOpenKeys.has(block.key) ? (
                       <p
                         className="mt-1 rounded-md border bg-muted/20 p-2 text-xs"
                         data-deepread="translation-serif"

@@ -3,6 +3,7 @@ import type {
   RailLayoutMode,
   ReadingDepthMode,
   ReadingSection,
+  ReadingViewMode,
 } from "@t3tools/research-library/reader";
 import { T, useGT, Var } from "gt-react";
 import {
@@ -12,9 +13,12 @@ import {
   FocusIcon,
   HelpCircleIcon,
   ImageIcon,
+  LanguagesIcon,
+  Loader2Icon,
   MinusIcon,
   PanelRightIcon,
   PlusIcon,
+  XIcon,
 } from "lucide-react";
 
 import { Badge } from "~/components/ui/badge";
@@ -35,14 +39,21 @@ export interface DeepReadStructureBarProps {
   readonly furthestPage: number;
   readonly estimatedMinutes: number;
   readonly depthMode: ReadingDepthMode;
+  readonly isPdfEntry?: boolean | undefined;
   readonly layoutMode: RailLayoutMode;
+  readonly readingViewMode?: ReadingViewMode | undefined;
   readonly railCollapsed: boolean;
   readonly focusMode: boolean;
   readonly panelOpen: boolean;
   readonly muddiestCount: number;
+  readonly translatingPage?: boolean | undefined;
+  readonly untranslatedCount?: number | undefined;
   readonly zoomPct: number;
   readonly onJumpToPage: (page: number, blockKey?: string) => void;
   readonly onChangeDepthMode: (mode: ReadingDepthMode) => void;
+  readonly onChangeReadingViewMode?: ((mode: ReadingViewMode) => void) | undefined;
+  readonly onTranslatePage?: (() => void) | undefined;
+  readonly onCancelTranslate?: (() => void) | undefined;
   readonly onNextKeyParagraph: () => void;
   readonly onChangeLayoutMode: (mode: RailLayoutMode) => void;
   readonly onToggleRailCollapsed: () => void;
@@ -60,14 +71,21 @@ export function DeepReadStructureBar({
   furthestPage,
   estimatedMinutes,
   depthMode,
+  isPdfEntry = true,
   layoutMode,
+  readingViewMode = "original",
   railCollapsed,
   focusMode,
   panelOpen,
   muddiestCount,
+  translatingPage = false,
+  untranslatedCount = 0,
   zoomPct,
   onJumpToPage,
   onChangeDepthMode,
+  onChangeReadingViewMode,
+  onTranslatePage,
+  onCancelTranslate,
   onNextKeyParagraph,
   onChangeLayoutMode,
   onToggleRailCollapsed,
@@ -121,37 +139,41 @@ export function DeepReadStructureBar({
           </Select>
         ) : null}
 
-        <div className="flex items-center gap-1 rounded-md border px-2 py-1 tabular-nums">
-          <Button
-            aria-label={gt("Previous page")}
-            disabled={currentPage <= 1}
-            size="xs"
-            variant="ghost"
-            onClick={() => onJumpToPage(Math.max(1, currentPage - 1))}
-          >
-            -
-          </Button>
-          <span data-testid="deepread-page-indicator">
-            <T>
-              p.<Var>{currentPage}</Var> / <Var>{Math.max(1, totalPages)}</Var>
-            </T>
-          </span>
-          <Button
-            aria-label={gt("Next page")}
-            disabled={currentPage >= Math.max(1, totalPages)}
-            size="xs"
-            variant="ghost"
-            onClick={() => onJumpToPage(Math.min(Math.max(1, totalPages), currentPage + 1))}
-          >
-            +
-          </Button>
-        </div>
+        {isPdfEntry || totalPages > 1 ? (
+          <div className="flex items-center gap-1 rounded-md border px-2 py-1 tabular-nums">
+            <Button
+              aria-label={gt("Previous page")}
+              disabled={currentPage <= 1}
+              size="xs"
+              variant="ghost"
+              onClick={() => onJumpToPage(Math.max(1, currentPage - 1))}
+            >
+              -
+            </Button>
+            <span data-testid="deepread-page-indicator">
+              <T>
+                p.<Var>{currentPage}</Var> / <Var>{Math.max(1, totalPages)}</Var>
+              </T>
+            </span>
+            <Button
+              aria-label={gt("Next page")}
+              disabled={currentPage >= Math.max(1, totalPages)}
+              size="xs"
+              variant="ghost"
+              onClick={() => onJumpToPage(Math.min(Math.max(1, totalPages), currentPage + 1))}
+            >
+              +
+            </Button>
+          </div>
+        ) : null}
 
-        <Badge size="sm" variant="outline">
-          <T>
-            Furthest p.<Var>{furthestPage}</Var>
-          </T>
-        </Badge>
+        {isPdfEntry || totalPages > 1 ? (
+          <Badge size="sm" variant="outline">
+            <T>
+              Furthest p.<Var>{furthestPage}</Var>
+            </T>
+          </Badge>
+        ) : null}
 
         <span className="text-muted-foreground tabular-nums">
           <T>
@@ -160,40 +182,95 @@ export function DeepReadStructureBar({
         </span>
       </div>
 
-      {/* Group 2: Skim depth, next key, figures, muddiest, layout, zoom, panel */}
+      {/* Group 2: Reading view, batch translation, depth/rails (PDF), zoom, companion panel */}
       <div className="flex flex-wrap items-center gap-1.5">
-        <div
-          aria-label={gt("Reading depth")}
-          className="inline-flex items-center rounded-md border p-0.5"
-          role="group"
-        >
-          {(["full", "highlights", "margins"] as const).map((mode) => (
-            <Button
-              key={mode}
-              size="xs"
-              variant={depthMode === mode ? "secondary" : "ghost"}
-              onClick={() => onChangeDepthMode(mode)}
-            >
-              {mode === "full" ? (
-                <T>Full</T>
-              ) : mode === "highlights" ? (
-                <T>Highlights</T>
-              ) : (
-                <T>Margins only</T>
-              )}
-            </Button>
-          ))}
-        </div>
+        {isPdfEntry ? (
+          <div
+            aria-label={gt("Reading depth")}
+            className="inline-flex items-center rounded-md border p-0.5"
+            role="group"
+          >
+            {(["full", "highlights", "margins"] as const).map((mode) => (
+              <Button
+                key={mode}
+                size="xs"
+                variant={depthMode === mode ? "secondary" : "ghost"}
+                onClick={() => onChangeDepthMode(mode)}
+              >
+                {mode === "full" ? (
+                  <T>Full</T>
+                ) : mode === "highlights" ? (
+                  <T>Highlights</T>
+                ) : (
+                  <T>Margins only</T>
+                )}
+              </Button>
+            ))}
+          </div>
+        ) : null}
 
-        <Button
-          size="xs"
-          title={gt("Jump to next key paragraph (N / Shift+N)")}
-          variant="outline"
-          onClick={onNextKeyParagraph}
-        >
-          <ArrowDownIcon className="size-3.5" />
-          <T>Next key</T>
-        </Button>
+        {onChangeReadingViewMode ? (
+          <div
+            aria-label={gt("Reading view")}
+            className="inline-flex items-center rounded-md border p-0.5"
+            data-testid="deepread-reading-view-toggle"
+            role="group"
+          >
+            {(["original", "translation", "parallel"] as const).map((mode) => (
+              <Button
+                key={mode}
+                size="xs"
+                variant={readingViewMode === mode ? "secondary" : "ghost"}
+                onClick={() => onChangeReadingViewMode(mode)}
+              >
+                {mode === "original" ? (
+                  <T>Original</T>
+                ) : mode === "translation" ? (
+                  <T>Translation</T>
+                ) : (
+                  <T>Parallel</T>
+                )}
+              </Button>
+            ))}
+          </div>
+        ) : null}
+
+        {onTranslatePage ? (
+          translatingPage ? (
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={onCancelTranslate}
+              title={gt("Cancel translation")}
+            >
+              <Loader2Icon className="size-3.5 animate-spin" />
+              <T>Translating...</T>
+              {onCancelTranslate ? <XIcon className="size-3" /> : null}
+            </Button>
+          ) : (
+            <Button
+              size="xs"
+              variant={untranslatedCount > 0 ? "default" : "outline"}
+              onClick={onTranslatePage}
+              title={gt("Translate all paragraphs on this page into Chinese")}
+            >
+              <LanguagesIcon className="size-3.5" />
+              <T>Translate page</T>
+            </Button>
+          )
+        ) : null}
+
+        {isPdfEntry ? (
+          <Button
+            size="xs"
+            title={gt("Jump to next key paragraph (N / Shift+N)")}
+            variant="outline"
+            onClick={onNextKeyParagraph}
+          >
+            <ArrowDownIcon className="size-3.5" />
+            <T>Next key</T>
+          </Button>
+        ) : null}
 
         {figures.length > 0 ? (
           <Select
@@ -203,7 +280,11 @@ export function DeepReadStructureBar({
               if (target) onJumpToPage(target.physicalPage, target.paragraphKey);
             }}
           >
-            <SelectTrigger aria-label={gt("Jump to figure or table")} size="sm">
+            <SelectTrigger
+              aria-label={gt("Jump to figure or table")}
+              size="sm"
+              className="w-auto min-w-[96px] max-w-[140px]"
+            >
               <ImageIcon className="size-3.5" />
               <SelectValue placeholder={gt("Figures")} />
             </SelectTrigger>
@@ -220,37 +301,45 @@ export function DeepReadStructureBar({
           </Select>
         ) : null}
 
-        <Button
-          size="xs"
-          variant={muddiestCount > 0 ? "secondary" : "ghost"}
-          onClick={onOpenMuddiestList}
-        >
-          <HelpCircleIcon className="size-3.5" />
-          <T>
-            Muddiest (<Var>{muddiestCount}</Var>)
-          </T>
-        </Button>
+        {muddiestCount > 0 || isPdfEntry ? (
+          <Button
+            size="xs"
+            variant={muddiestCount > 0 ? "secondary" : "ghost"}
+            onClick={onOpenMuddiestList}
+          >
+            <HelpCircleIcon className="size-3.5" />
+            <T>
+              Muddiest (<Var>{muddiestCount}</Var>)
+            </T>
+          </Button>
+        ) : null}
 
-        <Button
-          aria-label={gt("Toggle split or right-only rails")}
-          size="xs"
-          title={layoutMode === "split" ? gt("Split left & right rails") : gt("Right-only rail")}
-          variant="ghost"
-          onClick={() => onChangeLayoutMode(layoutMode === "split" ? "right" : "split")}
-        >
-          <Columns2Icon className="size-3.5" />
-          {layoutMode === "split" ? <T>Split rails</T> : <T>Right rail</T>}
-        </Button>
+        {isPdfEntry ? (
+          <>
+            <Button
+              aria-label={gt("Toggle split or right-only rails")}
+              size="xs"
+              title={
+                layoutMode === "split" ? gt("Split left & right rails") : gt("Right-only rail")
+              }
+              variant="ghost"
+              onClick={() => onChangeLayoutMode(layoutMode === "split" ? "right" : "split")}
+            >
+              <Columns2Icon className="size-3.5" />
+              {layoutMode === "split" ? <T>Split rails</T> : <T>Right rail</T>}
+            </Button>
 
-        <Button
-          aria-label={gt("Toggle margin rails")}
-          size="xs"
-          variant={railCollapsed ? "secondary" : "ghost"}
-          onClick={onToggleRailCollapsed}
-        >
-          <EyeOffIcon className="size-3.5" />
-          {railCollapsed ? <T>Show rails</T> : <T>Hide rails</T>}
-        </Button>
+            <Button
+              aria-label={gt("Toggle margin rails")}
+              size="xs"
+              variant={railCollapsed ? "secondary" : "ghost"}
+              onClick={onToggleRailCollapsed}
+            >
+              <EyeOffIcon className="size-3.5" />
+              {railCollapsed ? <T>Show rails</T> : <T>Hide rails</T>}
+            </Button>
+          </>
+        ) : null}
 
         <Button
           aria-label={gt("Toggle focus mode")}

@@ -103,7 +103,10 @@ import {
   type ParsedFeedItem,
 } from "@t3tools/research-library";
 import {
+  computeParagraphAnchor,
+  matchGlossaryTermsForText,
   parseDeepReadGuideImport,
+  parseTranslationGlossary,
   WKB_ANNOTATION_KINDS,
   type WkbAnnotationKind,
 } from "@t3tools/research-library/reader";
@@ -299,6 +302,11 @@ export class LibraryService extends Context.Service<
     readonly runReadingAiAction: (
       input: LibraryRunReadingAiActionInput,
     ) => Effect.Effect<LibraryRunReadingAiActionResult, LibraryRpcError>;
+    readonly pretranslateEntry: (input: {
+      readonly entryId: string;
+      readonly instanceId?: string | undefined;
+      readonly model?: string | undefined;
+    }) => Effect.Effect<{ readonly translatedCount: number }, LibraryRpcError>;
     readonly importGuide: (
       input: LibraryImportGuideInput,
     ) => Effect.Effect<LibraryReadingInsightContract, LibraryRpcError>;
@@ -382,10 +390,22 @@ type StoredImaConfig = typeof StoredImaConfigSchema.Type;
 const StoredImaConfigJson = Schema.fromJsonString(StoredImaConfigSchema);
 const UnknownJsonString = Schema.fromJsonString(Schema.Unknown);
 const encodeUnknownJson = Schema.encodeEffect(UnknownJsonString);
+const decodeUnknownJsonSync = Schema.decodeUnknownOption(UnknownJsonString);
 const decodeStoredImaConfig = Schema.decodeEffect(StoredImaConfigJson);
 const encodeStoredImaConfig = Schema.encodeEffect(StoredImaConfigJson);
 
+function hasStoredParagraphTranslation(analysisJson: string | null | undefined): boolean {
+  if (!analysisJson) return false;
+  const parsedOpt = decodeUnknownJsonSync(analysisJson);
+  if (Option.isNone(parsedOpt)) return false;
+  const parsed = parsedOpt.value;
+  if (!parsed || typeof parsed !== "object") return false;
+  const translation = (parsed as { translation?: unknown }).translation;
+  return typeof translation === "string" && translation.trim().length > 0;
+}
+
 const make = Effect.gen(function* () {
+  const serviceScope = yield* Effect.scope;
   const config = yield* ServerConfig.ServerConfig;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const wkbService = yield* Effect.serviceOption(WkbBridgeService.WkbBridgeService);
@@ -415,6 +435,7 @@ const make = Effect.gen(function* () {
 
   // Per-environment write coordinator shared by DB writes, blob publication, and delayed GC.
   const lock = yield* Semaphore.make(1);
+  const pretranslatingEntryIds = new Set<string>();
 
   const enrichEntry = (entry: LibraryEntry): LibraryEntry => {
     if (entry.blobSha256 === null) return entry;
@@ -738,6 +759,13 @@ const make = Effect.gen(function* () {
             }),
           ),
         );
+        // Kick off background Chinese pre-translation immediately upon article ingestion.
+        if (Option.isSome(readingAiOpt) && entry.body.trim().length >= 80) {
+          yield* pretranslateEntry({ entryId: entry.id }).pipe(
+            Effect.ignore,
+            Effect.forkIn(serviceScope),
+          );
+        }
         return {
           entry,
           fetched: true,
@@ -905,6 +933,13 @@ const make = Effect.gen(function* () {
             }),
           );
 
+          if (Option.isSome(readingAiOpt)) {
+            yield* pretranslateEntry({ entryId: entry.id }).pipe(
+              Effect.ignore,
+              Effect.forkIn(serviceScope),
+            );
+          }
+
           return {
             entry,
             warnings: exported.warnings,
@@ -1040,14 +1075,145 @@ const make = Effect.gen(function* () {
         reason: "Reading AI runner is not available on this server.",
       });
     }
-    const { entry, pages } = yield* run("loadForAiAction", () => {
-      const found = database.getEntry(input.entryId);
-      if (!found) throw new DomainNotFoundError(input.entryId);
+    const { entry, pages, glossaryTerms, existingParagraphs } = yield* run(
+      "loadForAiAction",
+      () => {
+        const found = database.getEntry(input.entryId);
+        if (!found) throw new DomainNotFoundError(input.entryId);
+        const rawGlossary =
+          input.action === "analyze_paragraph" || input.action === "translate_page"
+            ? database.getReadingPreference("translationGlossary")
+            : null;
+        const glossaryEntries = rawGlossary ? parseTranslationGlossary(rawGlossary) : [];
+        const glossarySampleText =
+          input.action === "translate_page"
+            ? (input.paragraphs ?? []).map((p) => p.text).join("\n")
+            : (input.quote ?? "");
+        const matched =
+          glossaryEntries.length > 0 && glossarySampleText
+            ? matchGlossaryTermsForText(glossarySampleText, glossaryEntries, "zh")
+            : [];
+        const existing =
+          input.action === "translate_page"
+            ? database.getReadingState(input.entryId).paragraphs
+            : [];
+        return {
+          entry: enrichEntry(found),
+          pages: [...database.getEntryPages(input.entryId)],
+          glossaryTerms: matched,
+          existingParagraphs: existing,
+        };
+      },
+    );
+
+    if (input.action === "translate_page") {
+      const targetParagraphs = (input.paragraphs ?? []).slice(0, 32);
+      if (targetParagraphs.length === 0) {
+        return yield* new LibraryValidationError({
+          field: "paragraphs",
+          reason: "No paragraphs provided for page translation.",
+        });
+      }
+      const physicalPage = input.physicalPage ?? 1;
+      const batchSize = 12;
+      const chunks: Array<ReadonlyArray<{ readonly anchor: string; readonly text: string }>> = [];
+      for (let offset = 0; offset < targetParagraphs.length; offset += batchSize) {
+        chunks.push(targetParagraphs.slice(offset, offset + batchSize));
+      }
+
+      const existingByAnchor = new Map(existingParagraphs.map((p) => [p.anchor, p]));
+      const translatedPairs: Array<{
+        readonly anchor: string;
+        readonly quote: string;
+        readonly translation: string;
+      }> = [];
+      let route: LibraryRunReadingAiActionResult["route"] = "cli_subscription";
+      let modelId = "";
+
+      const chunkResults = yield* Effect.forEach(
+        chunks,
+        (chunk) =>
+          readingAiOpt.value
+            .executeAction({
+              entry,
+              pages,
+              action: "translate_page",
+              physicalPage,
+              paragraphs: chunk,
+              instanceId: input.instanceId,
+              model: input.model,
+              strictModel: input.strictModel ?? false,
+              ...(glossaryTerms.length > 0 ? { glossaryTerms } : {}),
+            })
+            .pipe(Effect.map((executed) => ({ chunk, executed }))),
+        { concurrency: 2 },
+      );
+
+      for (const { chunk, executed } of chunkResults) {
+        route = executed.route;
+        modelId = executed.modelId;
+        const payload = executed.payload as {
+          readonly translations?: ReadonlyArray<{
+            readonly idx?: number;
+            readonly translation?: string;
+          }>;
+        };
+        const byIdx = new Map<number, string>();
+        for (const item of payload.translations ?? []) {
+          if (typeof item.idx === "number" && typeof item.translation === "string") {
+            const cleaned = item.translation.trim();
+            if (cleaned) byIdx.set(item.idx, cleaned);
+          }
+        }
+        chunk.forEach((p, idx) => {
+          const translated = byIdx.get(idx);
+          if (translated) {
+            translatedPairs.push({
+              anchor: p.anchor,
+              quote: p.text,
+              translation: translated,
+            });
+          }
+        });
+      }
+
+      const persistedParagraphs = yield* run("persistPageTranslations", () =>
+        translatedPairs.map(({ anchor, quote, translation }) => {
+          const prev = existingByAnchor.get(anchor);
+          let nextAnalysisObj: Record<string, unknown> = { translation };
+          if (prev?.analysisJson) {
+            try {
+              const parsed: unknown = JSON.parse(prev.analysisJson);
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                nextAnalysisObj = { ...(parsed as Record<string, unknown>), translation };
+              }
+            } catch {
+              // Ignore malformed legacy analysisJson and overwrite cleanly with translation.
+            }
+          }
+          return database.upsertReadingParagraph({
+            entryId: entry.id,
+            physicalPage,
+            anchor,
+            quote: prev?.quote || quote,
+            analysisJson: JSON.stringify(nextAnalysisObj),
+          });
+        }),
+      );
+
+      const summaryJson = yield* encodeUnknownJson({
+        translatedCount: persistedParagraphs.length,
+        requestedCount: targetParagraphs.length,
+      }).pipe(Effect.orElseSucceed(() => "{}"));
+
       return {
-        entry: enrichEntry(found),
-        pages: [...database.getEntryPages(input.entryId)],
+        action: input.action,
+        route,
+        modelId,
+        payloadJson: summaryJson,
+        paragraphs: persistedParagraphs,
       };
-    });
+    }
 
     // Execute AI action BEFORE touching SQLite so cancellation or failure never persists dirty state.
     const executed = yield* readingAiOpt.value.executeAction({
@@ -1061,6 +1227,7 @@ const make = Effect.gen(function* () {
       instanceId: input.instanceId,
       model: input.model,
       strictModel: input.strictModel,
+      ...(glossaryTerms.length > 0 ? { glossaryTerms } : {}),
     });
 
     const payloadJson = yield* encodeUnknownJson(executed.payload).pipe(
@@ -1128,6 +1295,108 @@ const make = Effect.gen(function* () {
       payloadJson,
       insight,
     };
+  });
+
+  const PRETRANSLATE_HEADING_RE =
+    /^(?:#{1,4}\s+|(?:\d+(?:\.\d+)*\.?\s+)[A-Z]|(?:Abstract|Introduction|Related Work|Method|Methodology|Experiments|Results|Discussion|Conclusion|Limitations|References)\b)/u;
+
+  const pretranslateEntry: LibraryService["Service"]["pretranslateEntry"] = Effect.fn(
+    "LibraryService.pretranslateEntry",
+  )(function* (input) {
+    if (Option.isNone(readingAiOpt)) {
+      return { translatedCount: 0 };
+    }
+    if (pretranslatingEntryIds.has(input.entryId)) {
+      return { translatedCount: 0 };
+    }
+    pretranslatingEntryIds.add(input.entryId);
+    return yield* Effect.gen(function* () {
+      const loaded = yield* run("loadForPretranslate", () => {
+        const entry = database.getEntry(input.entryId);
+        if (!entry) return null;
+        const state = database.getReadingState(input.entryId, { includePages: true });
+        return { entry, paragraphs: state.paragraphs, pages: state.pages ?? [] };
+      });
+      if (!loaded) return { translatedCount: 0 };
+
+      const pageWork: Array<{ readonly physicalPage: number; readonly text: string }> =
+        loaded.pages.length > 1
+          ? loaded.pages
+              .slice(0, 12)
+              .map((page) => ({ physicalPage: page.physicalPage, text: page.text.trim() }))
+              .filter((page) => page.text.length >= 60)
+          : [{ physicalPage: 1, text: loaded.entry.body.trim() }].filter(
+              (page) => page.text.length >= 60,
+            );
+
+      if (pageWork.length === 0) return { translatedCount: 0 };
+      const sampleText = pageWork
+        .slice(0, 2)
+        .map((p) => p.text.slice(0, 2_500))
+        .join("\n");
+      const latin = (sampleText.match(/[A-Za-z]/gu) ?? []).length;
+      const cjk = (sampleText.match(/[\u4e00-\u9fff]/gu) ?? []).length;
+      if (latin < 60 || cjk >= latin * 0.25) {
+        return { translatedCount: 0 };
+      }
+
+      const translatedKeys = new Set<string>();
+      for (const p of loaded.paragraphs) {
+        if (hasStoredParagraphTranslation(p.analysisJson)) {
+          translatedKeys.add(`${p.physicalPage}:${p.anchor}`);
+        }
+      }
+
+      const MAX_PRETRANSLATE_PARAGRAPHS = 192;
+      const WAVE_SIZE = 32;
+      let totalTranslated = 0;
+      let remainingBudget = MAX_PRETRANSLATE_PARAGRAPHS;
+
+      for (const page of pageWork) {
+        if (remainingBudget <= 0) break;
+        const chunks = page.text
+          .split(/\n{2,}/u)
+          .map((chunk) => chunk.trim())
+          .filter((chunk) => chunk.length >= 16);
+
+        const pendingForPage: Array<{ readonly anchor: string; readonly text: string }> = [];
+        for (const chunk of chunks) {
+          const isHeading = chunk.length <= 120 && PRETRANSLATE_HEADING_RE.test(chunk);
+          if (isHeading) continue;
+          const anchor = computeParagraphAnchor(page.physicalPage, chunk);
+          if (translatedKeys.has(`${page.physicalPage}:${anchor}`)) continue;
+          pendingForPage.push({ anchor, text: chunk.slice(0, 7_500) });
+          if (pendingForPage.length >= remainingBudget) break;
+        }
+
+        for (let offset = 0; offset < pendingForPage.length; offset += WAVE_SIZE) {
+          const wave = pendingForPage.slice(offset, offset + WAVE_SIZE);
+          const waveRes = yield* runReadingAiAction({
+            entryId: loaded.entry.id,
+            action: "translate_page",
+            physicalPage: page.physicalPage,
+            paragraphs: wave,
+            ...(input.instanceId ? { instanceId: input.instanceId } : {}),
+            ...(input.model ? { model: input.model } : {}),
+          }).pipe(Effect.result);
+          if (waveRes._tag === "Success") {
+            const count = waveRes.success.paragraphs?.length ?? 0;
+            totalTranslated += count;
+            remainingBudget -= wave.length;
+          } else {
+            break;
+          }
+        }
+      }
+
+      return { translatedCount: totalTranslated };
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          pretranslatingEntryIds.delete(input.entryId);
+        }),
+      ),
+    );
   });
 
   const importGuide: LibraryService["Service"]["importGuide"] = Effect.fn(
@@ -2026,6 +2295,7 @@ const make = Effect.gen(function* () {
     setReadingPreference,
     listReadingModels,
     runReadingAiAction,
+    pretranslateEntry,
     importGuide,
     syncWkbAnnotations,
     submitToWkb,

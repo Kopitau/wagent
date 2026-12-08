@@ -26,8 +26,24 @@ export {
   RAIL_LAYOUT_MODES,
   READING_ANCHOR_ALGO_VERSION,
   READING_DEPTH_MODES,
+  READING_VIEW_MODES,
   WKB_ANNOTATION_KINDS,
 } from "./types.ts";
+export {
+  alignParagraphSentences,
+  extractProtectedTokens,
+  matchGlossaryTermsForText,
+  parseTranslationGlossary,
+  removeGlossaryTerm,
+  serializeTranslationGlossary,
+  splitTranslationSentences,
+  upsertGlossaryTerm,
+  validateTranslationRevision,
+} from "./parallelTranslation.ts";
+export type {
+  ParallelSentenceAlignment,
+  TranslationRevisionValidation,
+} from "./parallelTranslation.ts";
 export type {
   ContinuationCandidate,
   DeepReadGuide,
@@ -54,7 +70,9 @@ export type {
   RailLayoutMode,
   ReadingDepthMode,
   ReadingSection,
+  ReadingViewMode,
   ReferenceEntry,
   TextSpanBox,
+  TranslationGlossaryEntry,
   WkbAnnotationKind,
 } from "./types.ts";

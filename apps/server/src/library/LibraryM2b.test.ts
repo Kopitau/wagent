@@ -63,6 +63,7 @@ describe("LibraryService M2b reading, AI dual-route, wkb sync, and ima credentia
           let capturedCliCwd = "";
           let capturedCliCwdWasEmpty = false;
           let capturedCliCwdExisted = false;
+          const capturedDirectRequests: string[] = [];
 
           const directStarted = yield* Deferred.make<void>();
           const directBlock = yield* Deferred.make<void>();
@@ -112,7 +113,7 @@ describe("LibraryService M2b reading, AI dual-route, wkb sync, and ima credentia
                     yield* Deferred.succeed(directStarted, undefined);
                     yield* Deferred.await(directBlock);
                   }
-                  void request;
+                  capturedDirectRequests.push(JSON.stringify(request));
                   return {
                     role: "contribution",
                     importance: 5,
@@ -237,6 +238,38 @@ describe("LibraryService M2b reading, AI dual-route, wkb sync, and ima credentia
           });
           expect(directRes.route).toBe("direct_api");
           expect(directRes.paragraph?.anchor).toBe("fnv1a-p1-001");
+
+          // 2b. Custom translation glossary matches source paragraph and injects constraints
+          yield* library.setReadingPreference({
+            scopeKey: "translationGlossary",
+            valueJson: JSON.stringify([
+              {
+                id: "term-surface-code",
+                source: "surface code decoder",
+                target: "表面码解码器",
+                targetLanguage: "zh",
+              },
+              {
+                id: "term-unrelated",
+                source: "toric lattice",
+                target: "环面晶格",
+                targetLanguage: "zh",
+              },
+            ]),
+          });
+          yield* library.runReadingAiAction({
+            entryId: entry.id,
+            action: "analyze_paragraph",
+            physicalPage: 1,
+            anchor: "fnv1a-p1-001",
+            quote: "We propose a surface code decoder.",
+            instanceId: "tg-direct",
+            model: "gpt-4o-mini",
+          });
+          const glossaryPrompt = capturedDirectRequests.at(-1) ?? "";
+          expect(glossaryPrompt).toContain("surface code decoder");
+          expect(glossaryPrompt).toContain("表面码解码器");
+          expect(glossaryPrompt).not.toContain("toric lattice");
 
           // 3. cli_subscription route executes inside a fresh EMPTY temp cwd with --tools "" and clamps page 99 -> 1..pageCount
           const cliRes = yield* library.runReadingAiAction({

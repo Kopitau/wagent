@@ -1,8 +1,10 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Pure non-Effect SSRF-protected fetcher requires node:dns, node:http, node:https, node:net, and hard deadline timers for DNS-pinned sockets.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Pure non-Effect SSRF-protected fetcher requires node:dns, node:http, node:https, node:net, node:tls, node:child_process, and hard deadline timers for DNS-pinned sockets.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeDns from "node:dns";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
+import * as NodeTls from "node:tls";
 import * as NodeZlib from "node:zlib";
 
 import { LibrarySsrfRejectedError, LibraryValidationError } from "../errors.ts";
@@ -340,26 +342,53 @@ function performPinnedHttpHop(input: {
   });
 }
 
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  nbsp: " ",
+  quot: '"',
+  apos: "'",
+  lt: "<",
+  gt: ">",
+  amp: "&",
+  ldquo: "“",
+  rdquo: "”",
+  lsquo: "‘",
+  rsquo: "’",
+  mdash: String.fromCodePoint(0x2014),
+  ndash: String.fromCodePoint(0x2013),
+  hellip: "…",
+  laquo: "«",
+  raquo: "»",
+  middot: "·",
+  bull: "•",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+  times: "×",
+  minus: "−",
+  plusmn: "±",
+};
+
 function decodeHtmlEntities(text: string): string {
-  return text
-    .replace(/&nbsp;/giu, " ")
-    .replace(/&amp;/giu, "&")
-    .replace(/&lt;/giu, "<")
-    .replace(/&gt;/giu, ">")
-    .replace(/&quot;/giu, '"')
-    .replace(/&#39;|&apos;/giu, "'")
-    .replace(/&#x([0-9a-f]+);/giu, (_, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : "";
-    })
-    .replace(/&#(\d+);/gu, (_, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : "";
-    });
+  const decodeOnce = (input: string) =>
+    input
+      .replace(/&#x([0-9a-f]+);/giu, (_, hex: string) => {
+        const code = Number.parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      })
+      .replace(/&#(\d+);/gu, (_, dec: string) => {
+        const code = Number.parseInt(dec, 10);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      })
+      .replace(/&([a-z]+);/giu, (full, name: string) => {
+        const mapped = NAMED_HTML_ENTITIES[name.toLowerCase()];
+        return mapped ?? full;
+      });
+  // Second pass handles double-encoded feed entities such as `&amp;ldquo;`.
+  return decodeOnce(decodeOnce(text));
 }
 
 function extractBalancedElementInnerHtml(html: string, idValue: string): string | null {
@@ -387,7 +416,315 @@ function extractBalancedElementInnerHtml(html: string, idValue: string): string 
   return html.slice(start);
 }
 
+interface ResolvedHttpProxy {
+  readonly host: string;
+  readonly port: number;
+}
+
+interface CachedMacOsProxy {
+  readonly checkedAt: number;
+  readonly httpProxy: ResolvedHttpProxy | null;
+  readonly httpsProxy: ResolvedHttpProxy | null;
+  readonly exceptions: ReadonlyArray<string>;
+}
+
+let cachedMacOsProxy: CachedMacOsProxy | null = null;
+const MACOS_PROXY_CACHE_TTL_MS = 30_000;
+
+function parseProxyUrl(raw: string | undefined): ResolvedHttpProxy | null {
+  if (!raw?.trim()) return null;
+  try {
+    const normalized = /^https?:\/\//iu.test(raw.trim()) ? raw.trim() : `http://${raw.trim()}`;
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const port = parsed.port ? Number.parseInt(parsed.port, 10) : 80;
+    if (!parsed.hostname || !Number.isFinite(port) || port <= 0 || port > 65535) return null;
+    return { host: parsed.hostname, port };
+  } catch {
+    return null;
+  }
+}
+
+function hostMatchesProxyException(host: string, exceptions: ReadonlyArray<string>): boolean {
+  const lower = host.toLowerCase();
+  for (const rawRule of exceptions) {
+    const rule = rawRule.trim().toLowerCase();
+    if (!rule) continue;
+    if (rule === "*" || rule === lower) return true;
+    if (rule.startsWith("*.") && (lower.endsWith(rule.slice(1)) || lower === rule.slice(2))) {
+      return true;
+    }
+    if (rule.startsWith(".") && lower.endsWith(rule)) return true;
+  }
+  return false;
+}
+
+function readMacOsSystemProxy(): CachedMacOsProxy {
+  const now = performance.now();
+  if (cachedMacOsProxy && now - cachedMacOsProxy.checkedAt < MACOS_PROXY_CACHE_TTL_MS) {
+    return cachedMacOsProxy;
+  }
+  let httpProxy: ResolvedHttpProxy | null = null;
+  let httpsProxy: ResolvedHttpProxy | null = null;
+  const exceptions: string[] = [];
+  try {
+    const output = NodeChildProcess.execFileSync("scutil", ["--proxy"], {
+      encoding: "utf8",
+      timeout: 1_500,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const readField = (key: string): string | null => {
+      const match = new RegExp(`^\\s*${key}\\s*:\\s*(.+)$`, "mu").exec(output);
+      return match?.[1]?.trim() ?? null;
+    };
+    if (readField("HTTPEnable") === "1") {
+      const host = readField("HTTPProxy");
+      const port = Number.parseInt(readField("HTTPPort") ?? "", 10);
+      if (host && Number.isFinite(port) && port > 0 && port <= 65535) {
+        httpProxy = { host, port };
+      }
+    }
+    if (readField("HTTPSEnable") === "1") {
+      const host = readField("HTTPSProxy");
+      const port = Number.parseInt(readField("HTTPSPort") ?? "", 10);
+      if (host && Number.isFinite(port) && port > 0 && port <= 65535) {
+        httpsProxy = { host, port };
+      }
+    }
+    const excBlock = /ExceptionsList\s*:\s*<array>\s*\{([\s\S]*?)\}/u.exec(output)?.[1];
+    if (excBlock) {
+      for (const match of excBlock.matchAll(/^\s*\d+\s*:\s*(.+)$/gmu)) {
+        if (match[1]?.trim()) exceptions.push(match[1].trim());
+      }
+    }
+  } catch {
+    // Non-macOS or scutil unavailable: fall back to direct connections.
+  }
+  cachedMacOsProxy = { checkedAt: now, httpProxy, httpsProxy, exceptions };
+  return cachedMacOsProxy;
+}
+
+function resolveConfiguredHttpProxy(url: URL): ResolvedHttpProxy | null {
+  const host = normalizedHostOf(url);
+  if (!isLikelyPublicHostname(host)) return null;
+
+  const noProxyEnv = (process.env.NO_PROXY ?? process.env.no_proxy ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (noProxyEnv.length > 0 && hostMatchesProxyException(host, noProxyEnv)) {
+    return null;
+  }
+
+  const envProxy =
+    url.protocol === "https:"
+      ? (parseProxyUrl(process.env.HTTPS_PROXY ?? process.env.https_proxy) ??
+        parseProxyUrl(process.env.HTTP_PROXY ?? process.env.http_proxy))
+      : parseProxyUrl(process.env.HTTP_PROXY ?? process.env.http_proxy);
+  if (envProxy) return envProxy;
+
+  const mac = readMacOsSystemProxy();
+  if (hostMatchesProxyException(host, mac.exceptions)) return null;
+  return url.protocol === "https:" ? (mac.httpsProxy ?? mac.httpProxy) : mac.httpProxy;
+}
+
+function performProxiedHttpHop(input: {
+  readonly url: URL;
+  readonly proxy: ResolvedHttpProxy;
+  readonly timeoutMs: number;
+  readonly maxBytes: number;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<RawHttpHopResponse> {
+  return new Promise((resolve, reject) => {
+    if (input.signal?.aborted) {
+      reject(new Error("Web fetch aborted."));
+      return;
+    }
+    let settled = false;
+    let activeReq: NodeHttp.ClientRequest | null = null;
+    let activeTunnelSocket: NodeNet.Socket | null = null;
+    const isHttps = input.url.protocol === "https:";
+    const targetHost = normalizedHostOf(input.url);
+    const targetPort = input.url.port ? Number.parseInt(input.url.port, 10) : isHttps ? 443 : 80;
+
+    const cleanup = () => {
+      clearTimeout(hardDeadlineTimer);
+      input.signal?.removeEventListener("abort", onAbort);
+    };
+    const settleResolve = (value: RawHttpHopResponse) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      activeReq?.destroy();
+      activeTunnelSocket?.destroy();
+      reject(err);
+    };
+
+    const hardDeadlineTimer = setTimeout(() => {
+      settleReject(new Error(`Web fetch timed out after ${input.timeoutMs}ms.`));
+    }, input.timeoutMs);
+    hardDeadlineTimer.unref?.();
+
+    const onAbort = () => {
+      settleReject(new Error("Web fetch aborted."));
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const requestHeaders = {
+      host: input.url.host,
+      "user-agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+      "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+      "accept-encoding": "gzip, deflate, br",
+    };
+
+    const handleHttpResponse = (res: NodeHttp.IncomingMessage) => {
+      const statusCode = res.statusCode ?? 0;
+      if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
+        const redirectHeaders = { ...res.headers };
+        res.destroy();
+        settleResolve({ statusCode, headers: redirectHeaders, body: Buffer.alloc(0) });
+        return;
+      }
+      const encoding = String(res.headers["content-encoding"] ?? "")
+        .trim()
+        .toLowerCase();
+      const stream: NodeJS.ReadableStream =
+        encoding === "gzip"
+          ? res.pipe(NodeZlib.createGunzip())
+          : encoding === "deflate"
+            ? res.pipe(NodeZlib.createInflate())
+            : encoding === "br"
+              ? res.pipe(NodeZlib.createBrotliDecompress())
+              : res;
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      stream.on("data", (chunk: Buffer) => {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > input.maxBytes) {
+          settleReject(new Error(`Response exceeded ${input.maxBytes} bytes.`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on("error", (err) => settleReject(err));
+      stream.on("end", () => {
+        settleResolve({
+          statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+        });
+      });
+    };
+
+    if (!isHttps) {
+      const req = NodeHttp.request(
+        {
+          host: input.proxy.host,
+          port: input.proxy.port,
+          method: "GET",
+          path: input.url.toString(),
+          headers: requestHeaders,
+          timeout: input.timeoutMs,
+        },
+        handleHttpResponse,
+      );
+      activeReq = req;
+      req.on("error", (err) => settleReject(err));
+      req.on("timeout", () =>
+        settleReject(new Error(`Web fetch timed out after ${input.timeoutMs}ms.`)),
+      );
+      req.end();
+      return;
+    }
+
+    const authority = `${targetHost}:${targetPort}`;
+    const connectReq = NodeHttp.request({
+      host: input.proxy.host,
+      port: input.proxy.port,
+      method: "CONNECT",
+      path: authority,
+      headers: { host: authority },
+      timeout: input.timeoutMs,
+    });
+    activeReq = connectReq;
+    connectReq.on("connect", (connectRes, tunnelSocket) => {
+      activeTunnelSocket = tunnelSocket;
+      if (connectRes.statusCode !== 200) {
+        settleReject(
+          new Error(`HTTP proxy CONNECT failed with status ${String(connectRes.statusCode)}.`),
+        );
+        return;
+      }
+      const tlsSocket = NodeTls.connect({
+        socket: tunnelSocket,
+        servername: targetHost,
+        ALPNProtocols: ["http/1.1"],
+      });
+      tlsSocket.on("error", (err) => settleReject(err));
+      const req = NodeHttps.request(
+        {
+          hostname: targetHost,
+          port: targetPort,
+          path: `${input.url.pathname}${input.url.search}`,
+          method: "GET",
+          createConnection: () => tlsSocket,
+          agent: false,
+          headers: requestHeaders,
+          timeout: input.timeoutMs,
+        },
+        handleHttpResponse,
+      );
+      activeReq = req;
+      req.on("error", (err) => settleReject(err));
+      req.on("timeout", () =>
+        settleReject(new Error(`Web fetch timed out after ${input.timeoutMs}ms.`)),
+      );
+      req.end();
+    });
+    connectReq.on("error", (err) => settleReject(err));
+    connectReq.on("timeout", () =>
+      settleReject(new Error(`Web fetch timed out after ${input.timeoutMs}ms.`)),
+    );
+    connectReq.end();
+  });
+}
+
+function extractAllBalancedTagContents(html: string, tagName: string): ReadonlyArray<string> {
+  const results: string[] = [];
+  const pattern = new RegExp(`<(\\/?)${tagName}\\b(?:[^>"']|"[^"]*"|'[^']*')*>`, "giu");
+  let depth = 0;
+  let contentStart = -1;
+  for (let match = pattern.exec(html); match !== null; match = pattern.exec(html)) {
+    const isClose = match[1] === "/";
+    const isSelfClosing = !isClose && match[0].endsWith("/>");
+    if (isSelfClosing) continue;
+    if (!isClose) {
+      if (depth === 0) {
+        contentStart = match.index + match[0].length;
+      }
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0 && contentStart >= 0) {
+        results.push(html.slice(contentStart, match.index));
+        contentStart = -1;
+      }
+    }
+  }
+  return results;
+}
+
 function extractTagContent(html: string, tagName: string): string | null {
+  const all = extractAllBalancedTagContents(html, tagName);
+  if (all.length > 0) return all[0]!;
   const match = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "iu").exec(html);
   return match?.[1] ?? null;
 }
@@ -407,19 +744,33 @@ function extractMetaContent(html: string, attrValue: string): string | null {
 function htmlFragmentToCleanText(fragment: string): string {
   const stripped = fragment
     .replace(/<!--[\s\S]*?-->/gu, " ")
+    // Convert LaTeXML / MathML formulas with embedded TeX annotations into `$...$` so DeepRead renders clean math.
     .replace(
-      /<(script|style|noscript|svg|iframe|template|nav|header|footer)\b[^>]*>[\s\S]*?<\/\1>/giu,
+      /<math\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<annotation\b[^>]*encoding\s*=\s*["']application\/x-tex["'][^>]*>([\s\S]*?)<\/annotation>[\s\S]*?<\/math>/giu,
+      (_, tex: string) => {
+        const cleanedTex = decodeHtmlEntities(tex).replace(/\s+/gu, " ").trim();
+        return cleanedTex ? ` $${cleanedTex}$ ` : " ";
+      },
+    )
+    .replace(
+      /<(script|style|noscript|svg|iframe|template|nav|header|footer|aside|form)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1>/giu,
       " ",
     )
+    // Strip SvelteKit / SPA hydration blobs embedded in `data-props="..."` attributes before tag stripping.
+    .replace(/\s+data-props\s*=\s*(?:"[^"]*"|'[^']*')/giu, "")
     .replace(/<br\s*\/?>/giu, "\n")
+    .replace(/<h([1-2])\b(?:[^>"']|"[^"]*"|'[^']*')*>/giu, "\n\n## ")
+    .replace(/<h3\b(?:[^>"']|"[^"]*"|'[^']*')*>/giu, "\n\n### ")
     .replace(/<\/(p|div|section|article|h[1-6]|li|blockquote|pre|tr)>/giu, "\n\n")
-    .replace(/<(li)\b[^>]*>/giu, "- ")
-    .replace(/<[^>]+>/gu, " ");
+    .replace(/<(li)\b(?:[^>"']|"[^"]*"|'[^']*')*>/giu, "- ")
+    // Quote-aware tag stripping so `>` inside attribute values never leaks raw JSON/HTML attributes into body text.
+    .replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/gu, " ");
   const decoded = decodeHtmlEntities(stripped);
   const normalizedLines = decoded
     .replace(/\r\n?/gu, "\n")
     .split("\n")
-    .map((line) => line.replace(/[ \t\f\v]+/gu, " ").trim());
+    .map((line) => line.replace(/[ \t\f\v]+/gu, " ").trim())
+    .map((line) => (line === "##" || line === "###" ? "" : line));
 
   const paragraphs: string[] = [];
   let blankPending = false;
@@ -461,17 +812,54 @@ export function extractArticleFromHtml(
     .trim()
     .slice(0, LIBRARY_MAX_TITLE_CHARS);
 
-  const mainFragment =
-    (isWeChat ? extractBalancedElementInnerHtml(html, "js_content") : null) ??
-    extractTagContent(html, "article") ??
-    extractTagContent(html, "main") ??
-    extractTagContent(html, "body") ??
-    html;
+  if (isWeChat) {
+    const wechatFragment =
+      extractBalancedElementInnerHtml(html, "js_content") ??
+      extractTagContent(html, "article") ??
+      extractTagContent(html, "main") ??
+      extractTagContent(html, "body") ??
+      html;
+    return {
+      title: title || urlString.slice(0, LIBRARY_MAX_TITLE_CHARS),
+      body: htmlFragmentToCleanText(wechatFragment).slice(0, LIBRARY_MAX_BODY_CHARS),
+      wechatBlocked,
+    };
+  }
 
-  const body = htmlFragmentToCleanText(mainFragment).slice(0, LIBRARY_MAX_BODY_CHARS);
+  // Pages like Google DeepMind Blog place small related-post cards in `<article>` while the real
+  // article prose lives in `<main>`. Evaluate all `<article>` blocks alongside `<main>` and `<body>`
+  // so teaser cards never shadow the actual article body.
+  const articleBodies = extractAllBalancedTagContents(html, "article")
+    .map((fragment) => htmlFragmentToCleanText(fragment))
+    .filter((text) => text.length > 0);
+  const longestArticle = articleBodies.reduce(
+    (best, cur) => (cur.length > best.length ? cur : best),
+    "",
+  );
+
+  const mainFragment = extractTagContent(html, "main");
+  const mainBody = mainFragment ? htmlFragmentToCleanText(mainFragment) : "";
+
+  const bodyFragment = extractTagContent(html, "body");
+  const pageBody = bodyFragment
+    ? htmlFragmentToCleanText(bodyFragment)
+    : htmlFragmentToCleanText(html);
+
+  let chosenBody = longestArticle;
+  if (
+    mainBody.length > 0 &&
+    (chosenBody.length < 600 ||
+      (mainBody.length >= 400 && chosenBody.length < mainBody.length * 0.45))
+  ) {
+    chosenBody = mainBody;
+  }
+  if (chosenBody.length < 250 && pageBody.length > chosenBody.length) {
+    chosenBody = pageBody;
+  }
+
   return {
     title: title || urlString.slice(0, LIBRARY_MAX_TITLE_CHARS),
-    body,
+    body: chosenBody.slice(0, LIBRARY_MAX_BODY_CHARS),
     wechatBlocked,
   };
 }
@@ -481,6 +869,127 @@ export function extractArticleFromHtml(
  * Throws `LibraryValidationError` for malformed/disallowed URLs and `LibrarySsrfRejectedError`
  * for any private/loopback/link-local/unresolvable host (including redirect targets).
  */
+function isTransientNetworkError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /socket disconnected before secure TLS|ECONNRESET|ETIMEDOUT|socket hang up/iu.test(msg);
+}
+
+async function fetchArxivFullHtmlPaper(
+  arxivId: string,
+  originalUrl: string,
+  options: FetchWebArticleOptions,
+): Promise<FetchedWebArticle | null> {
+  try {
+    const htmlDoc = await fetchPublicTextDocument(
+      `https://arxiv.org/html/${encodeURIComponent(arxivId)}`,
+      {
+        ...options,
+        maxBytes: Math.max(options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES, 8 * 1024 * 1024),
+      },
+    );
+    if (!htmlDoc.contentType.includes("text/html")) return null;
+    // Strip the bibliography section so the full paper prose + math fits cleanly within LIBRARY_MAX_BODY_CHARS.
+    const withoutBib = htmlDoc.text
+      .replace(
+        /<section\b[^>]*class\s*=\s*["'][^"']*ltx_bibliography[^"']*["'][^>]*>[\s\S]*?<\/section>/giu,
+        "",
+      )
+      .replace(
+        /<div\b[^>]*class\s*=\s*["'][^"']*ltx_page_navbar[^"']*["'][^>]*>[\s\S]*?<\/div>/giu,
+        "",
+      );
+    const extracted = extractArticleFromHtml(withoutBib, htmlDoc.finalUrl);
+    if (extracted.body.length < 1_200) return null;
+    const cleanTitle = extracted.title.replace(/^\[[\d.v]+\]\s*/u, "").trim();
+    return {
+      finalUrl: originalUrl,
+      kind: "web",
+      title: cleanTitle || `arXiv:${arxivId}`,
+      body: extracted.body,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchHuggingFacePaperClean(
+  paperId: string,
+  originalUrl: string,
+  options: FetchWebArticleOptions,
+): Promise<FetchedWebArticle | null> {
+  const fullPaper = await fetchArxivFullHtmlPaper(paperId, originalUrl, options);
+  if (fullPaper) {
+    return fullPaper;
+  }
+  try {
+    const apiDoc = await fetchPublicTextDocument(
+      `https://huggingface.co/api/papers/${encodeURIComponent(paperId)}`,
+      options,
+    );
+    const parsed = JSON.parse(apiDoc.text) as {
+      title?: unknown;
+      summary?: unknown;
+      ai_summary?: unknown;
+      ai_keywords?: unknown;
+      authors?: unknown;
+      publishedAt?: unknown;
+      githubRepo?: unknown;
+      projectPage?: unknown;
+    };
+    const title =
+      typeof parsed.title === "string" && parsed.title.trim()
+        ? parsed.title.trim().slice(0, LIBRARY_MAX_TITLE_CHARS)
+        : `Paper ${paperId}`;
+    const authors = Array.isArray(parsed.authors)
+      ? parsed.authors
+          .map((a) =>
+            a && typeof a === "object" && typeof (a as { name?: unknown }).name === "string"
+              ? (a as { name: string }).name.trim()
+              : "",
+          )
+          .filter(Boolean)
+      : [];
+    const keywords = Array.isArray(parsed.ai_keywords)
+      ? parsed.ai_keywords.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+      : [];
+    const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+    const aiSummary = typeof parsed.ai_summary === "string" ? parsed.ai_summary.trim() : "";
+
+    const blocks: string[] = [];
+    if (authors.length > 0) {
+      blocks.push(`Authors: ${authors.slice(0, 20).join(", ")}`);
+    }
+    if (aiSummary) {
+      blocks.push("## Key Takeaway", aiSummary);
+    }
+    if (summary) {
+      blocks.push("## Abstract", summary);
+    }
+    if (keywords.length > 0) {
+      blocks.push(`Keywords: ${keywords.join(", ")}`);
+    }
+    const links: string[] = [`arXiv: https://arxiv.org/abs/${paperId}`];
+    if (typeof parsed.githubRepo === "string" && parsed.githubRepo.trim()) {
+      links.push(`GitHub: ${parsed.githubRepo.trim()}`);
+    }
+    if (typeof parsed.projectPage === "string" && parsed.projectPage.trim()) {
+      links.push(`Project: ${parsed.projectPage.trim()}`);
+    }
+    blocks.push("## Links", ...links);
+
+    const body = blocks.join("\n\n").trim().slice(0, LIBRARY_MAX_BODY_CHARS);
+    if (body.length < 60) return null;
+    return {
+      finalUrl: originalUrl,
+      kind: "web",
+      title,
+      body,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchPublicTextDocument(
   rawUrl: string,
   options: FetchWebArticleOptions = {},
@@ -498,32 +1007,60 @@ export async function fetchPublicTextDocument(
   const deadlineAt = performance.now() + timeoutMs;
 
   let currentUrl = new URL(normalizedUrl);
+  const useCustomTransport = options.requestHop !== undefined || options.dnsResolver !== undefined;
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const remainingBeforeDns = Math.ceil(deadlineAt - performance.now());
     if (remainingBeforeDns <= 0) {
       throw new Error(`Web fetch timed out after ${timeoutMs}ms.`);
     }
-    const pinnedAddress = await Promise.race([
-      resolveAndPinPublicAddress(currentUrl, dnsResolver),
-      new Promise<never>((_, reject) => {
-        const timer = setTimeout(
-          () => reject(new Error(`Web fetch timed out after ${timeoutMs}ms.`)),
-          remainingBeforeDns,
-        );
-        timer.unref?.();
-      }),
-    ]);
-    const remainingMs = Math.ceil(deadlineAt - performance.now());
-    if (remainingMs <= 0) {
-      throw new Error(`Web fetch timed out after ${timeoutMs}ms.`);
+    const configuredProxy = useCustomTransport ? null : resolveConfiguredHttpProxy(currentUrl);
+    const executeHop = async (hopTimeoutMs: number): Promise<RawHttpHopResponse> => {
+      if (configuredProxy) {
+        return performProxiedHttpHop({
+          url: currentUrl,
+          proxy: configuredProxy,
+          timeoutMs: hopTimeoutMs,
+          maxBytes,
+          signal: options.signal,
+        });
+      }
+      const pinnedAddress = await Promise.race([
+        resolveAndPinPublicAddress(currentUrl, dnsResolver),
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`Web fetch timed out after ${timeoutMs}ms.`)),
+            hopTimeoutMs,
+          );
+          timer.unref?.();
+        }),
+      ]);
+      const remainingMs = Math.max(1_000, Math.ceil(deadlineAt - performance.now()));
+      return requestHop({
+        url: currentUrl,
+        pinnedAddress,
+        timeoutMs: remainingMs,
+        maxBytes,
+        signal: options.signal,
+      });
+    };
+
+    let response: RawHttpHopResponse;
+    try {
+      response = await executeHop(remainingBeforeDns);
+    } catch (firstErr) {
+      const retryRemainingMs = Math.ceil(deadlineAt - performance.now());
+      if (
+        !options.requestHop &&
+        isTransientNetworkError(firstErr) &&
+        retryRemainingMs > 2_000 &&
+        !options.signal?.aborted
+      ) {
+        await new Promise((r) => setTimeout(r, 350));
+        response = await executeHop(Math.max(1_000, Math.ceil(deadlineAt - performance.now())));
+      } else {
+        throw firstErr;
+      }
     }
-    const response = await requestHop({
-      url: currentUrl,
-      pinnedAddress,
-      timeoutMs: remainingMs,
-      maxBytes,
-      signal: options.signal,
-    });
 
     if (response.statusCode >= 300 && response.statusCode < 400) {
       const locationHeader = response.headers.location;
@@ -566,6 +1103,24 @@ export async function fetchWebArticle(
   rawUrl: string,
   options: FetchWebArticleOptions = {},
 ): Promise<FetchedWebArticle> {
+  const trimmedUrl = rawUrl.trim();
+  const hfPaperMatch =
+    /^https?:\/\/huggingface\.co\/papers\/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)/iu.exec(trimmedUrl);
+  if (hfPaperMatch?.[1] && !options.requestHop) {
+    const cleanPaper = await fetchHuggingFacePaperClean(hfPaperMatch[1], trimmedUrl, options);
+    if (cleanPaper) {
+      return cleanPaper;
+    }
+  }
+  const arxivAbsMatch =
+    /^https?:\/\/(?:www\.)?arxiv\.org\/abs\/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)/iu.exec(trimmedUrl);
+  if (arxivAbsMatch?.[1] && !options.requestHop) {
+    const fullArxiv = await fetchArxivFullHtmlPaper(arxivAbsMatch[1], trimmedUrl, options);
+    if (fullArxiv) {
+      return fullArxiv;
+    }
+  }
+
   const { finalUrl, contentType, text } = await fetchPublicTextDocument(rawUrl, options);
   const currentUrl = new URL(finalUrl);
 
